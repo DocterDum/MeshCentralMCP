@@ -113,7 +113,7 @@ impl MeshServer {
     }
 
     #[tool(
-        description = "Run a command on a managed device and return its output. Every call is written to an audit log.",
+        description = "Run a command on a managed device and return its output. Every call is written to an audit log. Keep timeout_secs below your client's own request timeout; if the wait ends first the command keeps running on the device (it cannot be cancelled from here) and its output is collected with mesh_get_result. Prefer several short commands over one long one.",
         annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
     )]
     async fn mesh_run_command(

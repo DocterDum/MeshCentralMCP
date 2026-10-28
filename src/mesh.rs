@@ -4,15 +4,23 @@
 //! against a live server: auth is the `x-meshauth` header
 //! (base64(user),base64(pass)); `runcommands` replies arrive as
 //! `{action:"msg", type:"runcommands", responseid, result}`.
+//!
+//! One websocket is shared by all callers. A background task reads it and files
+//! replies by id, so waiting for a command never holds a lock and a slow
+//! command can't block other requests.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -83,13 +91,28 @@ pub enum Outcome {
     Pending(String),
 }
 
+/// State shared between the reader task and the callers.
+struct Shared {
+    /// Command id -> output; `None` while the command is still running.
+    results: StdMutex<HashMap<String, Option<String>>>,
+    /// Woken whenever a result arrives or the connection dies.
+    notify: Notify,
+    dead: AtomicBool,
+}
+
 struct Conn {
-    ws: Ws,
-    counter: u64,
-    /// Commands sent whose reply hasn't arrived yet.
-    pending: HashSet<String>,
-    /// Replies that arrived after their caller stopped waiting.
-    late: HashMap<String, String>,
+    sink: Mutex<SplitSink<Ws, Message>>,
+    shared: Arc<Shared>,
+    counter: AtomicU64,
+    /// `meshes` / `nodes` replies, for inventory calls.
+    events: broadcast::Sender<Value>,
+    reader: JoinHandle<()>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 impl Conn {
@@ -103,43 +126,79 @@ impl Conn {
             .await
             .context("connect timed out")?
             .context("websocket handshake failed (bad URL, TLS error, or login rejected)")?;
-        Ok(Self { ws, counter: 0, pending: HashSet::new(), late: HashMap::new() })
-    }
+        let (sink, mut stream) = ws.split();
+        let shared = Arc::new(Shared {
+            results: StdMutex::new(HashMap::new()),
+            notify: Notify::new(),
+            dead: AtomicBool::new(false),
+        });
+        let (events, _) = broadcast::channel(64);
 
-    async fn send(&mut self, v: &Value) -> Result<()> {
-        self.ws.send(Message::Text(v.to_string().into())).await?;
-        Ok(())
-    }
-
-    async fn next_json(&mut self, wait: Duration) -> Result<Option<Value>> {
-        loop {
-            match timeout(wait, self.ws.next()).await {
-                Err(_) | Ok(None) => return Ok(None),
-                Ok(Some(Err(e))) => return Err(anyhow!(e)),
-                Ok(Some(Ok(Message::Text(t)))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                        return Ok(Some(v));
+        let (sh, ev) = (shared.clone(), events.clone());
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                match msg {
+                    Message::Text(t) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            Self::dispatch(&sh, &ev, v);
+                        }
                     }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                Ok(Some(Ok(Message::Close(_)))) => bail!("server closed the connection"),
-                Ok(Some(Ok(_))) => {}
             }
+            sh.dead.store(true, Ordering::SeqCst);
+            sh.notify.notify_waiters();
+        });
+        Ok(Self { sink: Mutex::new(sink), shared, counter: AtomicU64::new(0), events, reader })
+    }
+
+    fn dispatch(sh: &Shared, events: &broadcast::Sender<Value>, v: Value) {
+        if v["action"] == "msg" && v["type"] == "runcommands" {
+            if let Some(rid) = v["responseid"].as_str() {
+                let mut results = sh.results.lock().unwrap();
+                if let Some(slot) = results.get_mut(rid) {
+                    *slot = Some(v["result"].as_str().unwrap_or_default().to_string());
+                    drop(results);
+                    sh.notify.notify_waiters();
+                }
+            }
+        } else if matches!(v["action"].as_str(), Some("meshes" | "nodes")) {
+            let _ = events.send(v);
         }
     }
 
-    async fn inventory(&mut self) -> Result<(Vec<Group>, Vec<Node>)> {
-        self.counter += 1;
-        let rid = format!("inv{}", self.counter);
+    fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::SeqCst)
+    }
+
+    fn next_id(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.counter.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    async fn send(&self, v: &Value) -> Result<()> {
+        let res = self.sink.lock().await.send(Message::Text(v.to_string().into())).await;
+        if res.is_err() {
+            self.shared.dead.store(true, Ordering::SeqCst);
+        }
+        Ok(res?)
+    }
+
+    async fn inventory(&self) -> Result<(Vec<Group>, Vec<Node>)> {
+        let mut rx = self.events.subscribe();
+        let rid = self.next_id("inv");
         self.send(&json!({ "action": "meshes" })).await?;
         self.send(&json!({ "action": "nodes", "responseid": rid })).await?;
         let (mut groups, mut nodes) = (None, None);
         let deadline = Instant::now() + Duration::from_secs(20);
         while groups.is_none() || nodes.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
-            let Some(v) = self.next_json(left).await? else {
-                bail!("timed out waiting for the device list");
+            let v = match timeout(left, rx.recv()).await {
+                Err(_) => bail!("timed out waiting for the device list"),
+                Ok(Ok(v)) => v,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => bail!("connection closed"),
             };
-            self.absorb(&v);
             match v["action"].as_str() {
                 Some("meshes") => {
                     groups = Some(
@@ -175,56 +234,56 @@ impl Conn {
         Ok((groups.unwrap(), nodes.unwrap()))
     }
 
-    /// Keep the result of a timed-out command if its reply turns up later.
-    fn absorb(&mut self, v: &Value) {
-        if v["action"] == "msg" && v["type"] == "runcommands" {
-            if let Some(rid) = v["responseid"].as_str() {
-                if self.pending.remove(rid) {
-                    self.late.insert(rid.to_string(), v["result"].as_str().unwrap_or_default().to_string());
-                }
-            }
+    async fn run(&self, node: &str, shell: Shell, cmd: &str, wait: Duration) -> Result<Outcome> {
+        let rid = self.next_id("run");
+        self.shared.results.lock().unwrap().insert(rid.clone(), None);
+        let sent = self
+            .send(&json!({
+                "action": "runcommands", "nodeids": [node], "type": shell as u32,
+                "cmds": cmd, "runAsUser": 0, "reply": true, "responseid": rid
+            }))
+            .await;
+        if let Err(e) = sent {
+            self.shared.results.lock().unwrap().remove(&rid);
+            return Err(e);
         }
-    }
-
-    async fn run(&mut self, node: &str, shell: Shell, cmd: &str, wait: Duration) -> Result<Outcome> {
-        self.counter += 1;
-        let rid = format!("run{}", self.counter);
-        self.send(&json!({
-            "action": "runcommands", "nodeids": [node], "type": shell as u32,
-            "cmds": cmd, "runAsUser": 0, "reply": true, "responseid": rid
-        }))
-        .await?;
-        self.pending.insert(rid.clone());
         self.wait_for(rid, wait).await
     }
 
-    async fn wait_for(&mut self, rid: String, wait: Duration) -> Result<Outcome> {
+    /// Wait up to `wait` for a command's output. Holds no lock while waiting.
+    async fn wait_for(&self, rid: String, wait: Duration) -> Result<Outcome> {
         let deadline = Instant::now() + wait;
         loop {
-            if let Some(out) = self.late.remove(&rid) {
-                return Ok(Outcome::Done(out));
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable(); // register before checking, so no wake-up is missed
+            {
+                let mut results = self.shared.results.lock().unwrap();
+                match results.get(&rid) {
+                    None => bail!("unknown command id '{rid}' (already collected, or the connection was reset since)"),
+                    Some(Some(_)) => {
+                        let out = results.remove(&rid).flatten().unwrap_or_default();
+                        return Ok(Outcome::Done(out));
+                    }
+                    Some(None) => {}
+                }
+            }
+            if self.is_dead() {
+                bail!("connection to MeshCentral lost; the command's output can no longer be collected");
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            let Some(v) = self.next_json(left).await? else {
+            if timeout(left, notified).await.is_err() {
                 return Ok(Outcome::Pending(rid));
-            };
-            self.absorb(&v);
+            }
         }
-    }
-
-    async fn result(&mut self, rid: &str, wait: Duration) -> Result<Outcome> {
-        if !self.pending.contains(rid) && !self.late.contains_key(rid) {
-            bail!("unknown command id '{rid}' (already collected, or the connection was reset since)");
-        }
-        self.wait_for(rid.to_string(), wait).await
     }
 }
 
-/// Shared handle: one websocket, serialised requests, lazy reconnect.
+/// Shared handle: one websocket, concurrent requests, lazy reconnect.
 pub struct Mesh {
     server: String,
     creds: Credentials,
-    conn: Mutex<Option<Conn>>,
+    conn: Mutex<Option<Arc<Conn>>>,
 }
 
 impl Mesh {
@@ -232,32 +291,27 @@ impl Mesh {
         Self { server, creds, conn: Mutex::new(None) }
     }
 
-    async fn with_conn<T>(
-        &self,
-        f: impl for<'a> FnOnce(&'a mut Conn) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
-    ) -> Result<T> {
+    /// The live connection, reconnecting if the last one died. The lock is held
+    /// only for this, never while waiting on a command.
+    async fn conn(&self) -> Result<Arc<Conn>> {
         let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(Conn::open(&self.server, &self.creds).await?);
+        if let Some(c) = guard.as_ref().filter(|c| !c.is_dead()) {
+            return Ok(c.clone());
         }
-        let res = f(guard.as_mut().unwrap()).await;
-        if res.is_err() {
-            *guard = None; // drop a possibly-broken socket; next call reconnects
-        }
-        res
+        let c = Arc::new(Conn::open(&self.server, &self.creds).await?);
+        *guard = Some(c.clone());
+        Ok(c)
     }
 
     pub async fn inventory(&self) -> Result<(Vec<Group>, Vec<Node>)> {
-        self.with_conn(|c| Box::pin(c.inventory())).await
+        self.conn().await?.inventory().await
     }
 
     pub async fn run(&self, node: String, shell: Shell, cmd: String, wait: Duration) -> Result<Outcome> {
-        self.with_conn(move |c| Box::pin(async move { c.run(&node, shell, &cmd, wait).await }))
-            .await
+        self.conn().await?.run(&node, shell, &cmd, wait).await
     }
 
     pub async fn result(&self, id: String, wait: Duration) -> Result<Outcome> {
-        self.with_conn(move |c| Box::pin(async move { c.result(&id, wait).await }))
-            .await
+        self.conn().await?.wait_for(id, wait).await
     }
 }

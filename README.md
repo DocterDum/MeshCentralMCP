@@ -15,6 +15,8 @@ Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the sa
 
 The server sees whatever the MeshCentral account behind the login token can see. Every command is appended to `audit.jsonl`. Devices are addressed by their MeshCentral id (shown by `mesh_list_devices`), since names are not unique. If a command outlives its wait (default 60s), `mesh_run_command` returns a command id and the output can be collected later with `mesh_get_result`; pending ids are kept only while the server process is running.
 
+Waiting for a command doesn't block other tool calls: they share one MeshCentral connection, but replies are routed by id. Timing out only stops the *wait*. MeshCentral has no way to cancel a `runcommands` request, so the process keeps running on the device. Keep `timeout_secs` below the MCP client's own request timeout, split long jobs (Windows Update scans, DISM) into short steps, and kill a runaway process with a follow-up command if needed. If the connection to MeshCentral drops, pending ids are lost.
+
 ## Setup
 
 1. In MeshCentral, create a login token (My Account).
