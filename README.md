@@ -21,19 +21,73 @@ The server sees whatever the MeshCentral account behind the login token can see.
 2. Copy `.env.example` to `.env` and fill it in.
 3. Build: `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
 
-### Claude Code / Claude desktop (stdio)
+## Connecting a client
+
+Stdio mode (the default) means the client starts the server itself as a local process. HTTP/HTTPS mode means you run the server and the client connects to its URL.
+
+The server reads `.env` from its **working directory**, so a client that launches it from elsewhere won't find your settings. Either start it from the repo folder, or set the variables in the client's `env` block instead (examples below).
+
+### Claude Desktop, stdio
+
+Edit the config file (Claude Desktop: Settings → Developer → Edit Config):
+
+| OS | File |
+|---|---|
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
 
 ```json
 {
   "mcpServers": {
     "meshcentral": {
-      "command": "C:\\path\\to\\MeshCentralMCP\\target\\release\\meshcentral-mcp.exe"
+      "command": "C:\\path\\to\\MeshCentralMCP\\target\\release\\meshcentral-mcp.exe",
+      "env": {
+        "MESH_SERVER_URL": "https://mesh.example.com",
+        "MESH_TOKEN_USER": "~t:xxxxxxxxxxxxxxxx",
+        "MESH_TOKEN_PASS": "xxxxxxxxxxxxxxxxxxxx"
+      }
     }
   }
 }
 ```
 
-The server reads `.env` from its working directory.
+Use absolute paths and double backslashes on Windows. Fully quit and restart Claude Desktop after editing. MCP logs are in `%APPDATA%\Claude\logs` (`mcp.log` and `mcp-server-meshcentral.log`).
+
+### Claude Code, stdio
+
+```
+claude mcp add meshcentral --scope user -- C:\path\to\MeshCentralMCP\target\release\meshcentral-mcp.exe
+```
+
+`--scope user` makes it available in every project and stores it in `~/.claude.json`. Omit it for the current project only, or use `--scope project` to write a shared `.mcp.json`. Add `--env MESH_SERVER_URL=... --env MESH_TOKEN_USER=... --env MESH_TOKEN_PASS=...` if the server won't be started from the repo folder.
+
+### Claude Code, HTTP or HTTPS
+
+Start the server in HTTP or HTTPS mode first (see below), then:
+
+```
+claude mcp add meshcentral --scope user --transport http https://your-host:8808/mcp --header "Authorization: Bearer meshmcp_..."
+```
+
+Use your server's address and the token from `mcp-http-token.txt`. For plain HTTP use an `http://` URL. The same entry in a `.mcp.json` or `~/.claude.json` looks like:
+
+```json
+{
+  "mcpServers": {
+    "meshcentral": {
+      "type": "http",
+      "url": "https://your-host:8808/mcp",
+      "headers": { "Authorization": "Bearer meshmcp_..." }
+    }
+  }
+}
+```
+
+With a self-signed certificate the client has to be told to trust it, otherwise the connection fails with a TLS error.
+
+### Claude Desktop and claude.ai, HTTP or HTTPS
+
+Not verified. Their remote connectors are expected to use OAuth rather than a static bearer token, in which case they can't connect until OAuth 2.1 is implemented (see the to-do).
 
 ### Streamable HTTP and HTTPS
 
