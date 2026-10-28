@@ -33,8 +33,11 @@ Edit the config file (Claude Desktop: Settings → Developer → Edit Config):
 
 | OS | File |
 |---|---|
-| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+| Windows (standard installer) | `%APPDATA%\Claude\claude_desktop_config.json` |
+| Windows (Microsoft Store / MSIX install) | `%LOCALAPPDATA%\Claude-Data\<package id>\claude_desktop_config.json`, for example `C:\Users\you\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json` |
 | macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+
+If the file isn't where you expect, use the **Edit Config** button, which opens the right one for your install.
 
 ```json
 {
