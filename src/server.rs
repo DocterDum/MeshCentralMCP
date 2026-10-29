@@ -15,12 +15,14 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Config {
     pub audit_path: String,
-    /// Open terminal sessions allowed per MCP client session; 0 = unlimited.
+    /// Open terminal sessions allowed at once; 0 = unlimited.
     pub max_terminals: usize,
+    /// Terminal sessions are server-wide, not per MCP session: some clients open
+    /// a fresh MCP session for every tool call, which would otherwise kill them.
+    pub sessions: Arc<Sessions>,
 }
 
-/// An open terminal. Sessions belong to one MCP client session, so they close
-/// when that client goes away (the `MeshServer` is dropped).
+/// An open terminal, until it is closed, its shell exits, or the device drops.
 struct Session {
     term: Arc<Terminal>,
     device: String,
@@ -29,7 +31,7 @@ struct Session {
 }
 
 #[derive(Default)]
-struct Sessions {
+pub struct Sessions {
     map: Mutex<HashMap<String, Session>>,
     counter: std::sync::atomic::AtomicU64,
 }
@@ -38,7 +40,6 @@ struct Sessions {
 pub struct MeshServer {
     mesh: Arc<Mesh>,
     cfg: Arc<Config>,
-    sessions: Arc<Sessions>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -125,7 +126,7 @@ fn internal(e: impl std::fmt::Display) -> ErrorData {
 #[tool_router]
 impl MeshServer {
     pub fn new(mesh: Arc<Mesh>, cfg: Arc<Config>) -> Self {
-        Self { mesh, cfg, sessions: Arc::default(), tool_router: Self::tool_router() }
+        Self { mesh, cfg, tool_router: Self::tool_router() }
     }
 
     #[tool(description = "List MeshCentral device groups.", annotations(read_only_hint = true))]
@@ -242,9 +243,9 @@ impl MeshServer {
             .map_err(internal)?;
         let term = Arc::new(term);
         let id = {
-            let mut map = self.sessions.map.lock().unwrap();
+            let mut map = self.cfg.sessions.map.lock().unwrap();
             self.check_cap_locked(&mut map)?; // another open may have finished while we connected
-            let n = self.sessions.counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let n = self.cfg.sessions.counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let id = format!("term{n}");
             let now = Instant::now();
             map.insert(id.clone(), Session { term: term.clone(), device: a.device.clone(), opened: now, last_used: now });
@@ -299,7 +300,7 @@ impl MeshServer {
         &self,
         Parameters(a): Parameters<TerminalCloseArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let removed = self.sessions.map.lock().unwrap().remove(&a.session_id);
+        let removed = self.cfg.sessions.map.lock().unwrap().remove(&a.session_id);
         let Some(s) = removed else {
             return Err(err(format!("no open terminal session '{}'", a.session_id)));
         };
@@ -312,7 +313,7 @@ impl MeshServer {
 
     #[tool(description = "List open terminal sessions with their device, age and idle time.", annotations(read_only_hint = true))]
     async fn mesh_terminal_list(&self) -> Result<CallToolResult, ErrorData> {
-        let mut map = self.sessions.map.lock().unwrap();
+        let mut map = self.cfg.sessions.map.lock().unwrap();
         map.retain(|_, s| !s.term.is_closed());
         let mut rows: Vec<String> = map
             .iter()
@@ -328,7 +329,7 @@ impl MeshServer {
 
 impl MeshServer {
     fn session(&self, id: &str) -> Result<(Arc<Terminal>, String), ErrorData> {
-        let mut map = self.sessions.map.lock().unwrap();
+        let mut map = self.cfg.sessions.map.lock().unwrap();
         let s = map
             .get_mut(id)
             .ok_or_else(|| err(format!("no open terminal session '{id}' (closed, or never opened); see mesh_terminal_list")))?;
@@ -337,7 +338,7 @@ impl MeshServer {
     }
 
     fn check_terminal_cap(&self) -> Result<(), ErrorData> {
-        self.check_cap_locked(&mut self.sessions.map.lock().unwrap())
+        self.check_cap_locked(&mut self.cfg.sessions.map.lock().unwrap())
     }
 
     /// Enforce MESH_MAX_TERMINALS (0 = unlimited), forgetting sessions that have closed.
@@ -356,7 +357,7 @@ impl MeshServer {
     /// Turn a read into tool output, forgetting the session if its terminal closed.
     fn finish_read(&self, id: &str, c: Chunk, prefix: String) -> Result<CallToolResult, ErrorData> {
         if c.closed {
-            self.sessions.map.lock().unwrap().remove(id);
+            self.cfg.sessions.map.lock().unwrap().remove(id);
         }
         let mut text = prefix;
         if c.text.is_empty() {

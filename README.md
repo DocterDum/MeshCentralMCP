@@ -24,7 +24,7 @@ The terminal tools open a real shell through MeshCentral's relay tunnel, the sam
 
 Unlike `mesh_run_command`, terminals don't use the agent's `runcommands` slot. The agent runs only one `runcommands` job at a time and silently drops any that arrive while it is busy, so a stuck job there blocks every later command on that device until it exits or the agent restarts. A terminal is not affected, and a runaway process can be stopped from it.
 
-Sessions belong to the MCP client session that opened them and close when it disconnects (or the server stops), when `mesh_terminal_close` is called, when the shell exits, or when the device drops. There is no idle timeout. At most `MESH_MAX_TERMINALS` (default 10, `0` = unlimited) can be open per client session. Every open, input and close is written to the audit log.
+Sessions are server-wide, not tied to an MCP client session (some clients open a fresh MCP session for every tool call, which would otherwise kill them). A session ends when `mesh_terminal_close` is called, when the shell exits, when the device drops, or when the server stops. There is no idle timeout; `mesh_terminal_list` shows what is open. At most `MESH_MAX_TERMINALS` (default 10, `0` = unlimited) can be open at once. Every open, input and close is written to the audit log.
 
 The server sees whatever the MeshCentral account behind the login token can see. Every command is appended to `audit.jsonl`. Devices are addressed by their MeshCentral id (shown by `mesh_list_devices`), since names are not unique. If a command outlives its wait (default 60s), `mesh_run_command` returns a command id and the output can be collected later with `mesh_get_result`; pending ids are kept only while the server process is running.
 
