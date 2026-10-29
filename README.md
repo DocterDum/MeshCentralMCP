@@ -20,7 +20,7 @@ Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the sa
 
 ### Terminals
 
-The terminal tools open a real shell through MeshCentral's relay tunnel, the same route as the web UI's terminal. State (`cd`, variables) persists between calls, and output comes back exactly as the terminal sends it, escape codes and prompt included; Claude decides a command is finished when the prompt returns. `mesh_terminal_send` returns once output has arrived and then been quiet for `idle_ms` (default 1500), or after `wait_secs` (default 30); use `mesh_terminal_read` for a job that is still going. Ctrl-C is `input: "\u0003"` with `enter: false`.
+The terminal tools open a real shell through MeshCentral's relay tunnel, the same route as the web UI's terminal. State (`cd`, variables) persists between calls. A console sends drawing instructions (cursor moves, overwrites, colours), not plain text, so the server runs a terminal emulator (the `vt100` crate, doing the job xterm.js does in the web UI) and returns the plain text of what the screen showed: no escape codes, overwritten text resolved, progress bars at their final state. Each read returns what is new since the last one: lines that scrolled off, plus the screen from its first changed line, prompt included. Claude decides a command is finished when the prompt returns. `mesh_terminal_send` returns once output has arrived and then been quiet for `idle_ms` (default 1500), or after `wait_secs` (default 30); use `mesh_terminal_read` for a job that is still going. Ctrl-C is `input: ""` with `enter: false`. Up to 20,000 scrolled-off lines are kept per session.
 
 Unlike `mesh_run_command`, terminals don't use the agent's `runcommands` slot. The agent runs only one `runcommands` job at a time and silently drops any that arrive while it is busy, so a stuck job there blocks every later command on that device until it exits or the agent restarts. A terminal is not affected, and a runaway process can be stopped from it.
 
@@ -132,7 +132,7 @@ A static bearer token is a stopgap, not real authentication; see the to-do below
 ## To-do
 
 - **OAuth 2.1 for the HTTP transport.** The MCP specification expects OAuth 2.1 (authorization code with PKCE, protected-resource and authorization-server metadata, dynamic client registration) for remote servers, and it is what remote connectors in Claude clients use. Planned: replace the static bearer token with it, ideally passing sign-in through to MeshCentral so each caller acts as their own MeshCentral user instead of sharing one login.
-- **Test the other shells.** Only PowerShell has been verified live, for both `mesh_run_command` and the terminal tools, on Windows. `cmd`, `sh` and `auto` still need testing on Windows, Linux and macOS devices.
+- **Test the other shells.** PowerShell (`mesh_run_command` and the terminal tools) and `cmd` (terminal) are verified live on Windows. `sh` and macOS/Linux devices still need testing.
 - File transfer and remote-desktop screenshots.
 
 ## Status
