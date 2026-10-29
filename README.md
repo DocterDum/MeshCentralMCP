@@ -12,10 +12,23 @@ Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the sa
 | `mesh_list_devices` | List devices (filter by group, name, online) |
 | `mesh_run_command` | Run a CMD / PowerShell / shell command on a device (by id) and return its output |
 | `mesh_get_result` | Collect the output of a command that was still running when the wait ended |
+| `mesh_terminal_open` | Open an interactive terminal (PowerShell, cmd or sh) on a device; returns a session id |
+| `mesh_terminal_send` | Type into a session and return the output that follows, raw, prompt included |
+| `mesh_terminal_read` | Read more output from a session (a command still running) |
+| `mesh_terminal_close` | Close a session |
+| `mesh_terminal_list` | List open sessions |
+
+### Terminals
+
+The terminal tools open a real shell through MeshCentral's relay tunnel, the same route as the web UI's terminal. State (`cd`, variables) persists between calls, and output comes back exactly as the terminal sends it, escape codes and prompt included; Claude decides a command is finished when the prompt returns. `mesh_terminal_send` returns once output has arrived and then been quiet for `idle_ms` (default 1500), or after `wait_secs` (default 30); use `mesh_terminal_read` for a job that is still going. Ctrl-C is `input: "\u0003"` with `enter: false`.
+
+Unlike `mesh_run_command`, terminals don't use the agent's `runcommands` slot. The agent runs only one `runcommands` job at a time and silently drops any that arrive while it is busy, so a stuck job there blocks every later command on that device until it exits or the agent restarts. A terminal is not affected, and a runaway process can be stopped from it.
+
+Sessions belong to the MCP client session that opened them and close when it disconnects (or the server stops), when `mesh_terminal_close` is called, when the shell exits, or when the device drops. There is no idle timeout. At most `MESH_MAX_TERMINALS` (default 10, `0` = unlimited) can be open per client session. Every open, input and close is written to the audit log.
 
 The server sees whatever the MeshCentral account behind the login token can see. Every command is appended to `audit.jsonl`. Devices are addressed by their MeshCentral id (shown by `mesh_list_devices`), since names are not unique. If a command outlives its wait (default 60s), `mesh_run_command` returns a command id and the output can be collected later with `mesh_get_result`; pending ids are kept only while the server process is running.
 
-Waiting for a command doesn't block other tool calls: they share one MeshCentral connection, but replies are routed by id. Timing out only stops the *wait*. MeshCentral has no way to cancel a `runcommands` request, so the process keeps running on the device. Keep `timeout_secs` below the MCP client's own request timeout, split long jobs (Windows Update scans, DISM) into short steps, and kill a runaway process with a follow-up command if needed. If the connection to MeshCentral drops, pending ids are lost.
+For anything long-running or interactive, prefer the terminal tools (below). Waiting for a command doesn't block other tool calls: they share one MeshCentral connection, but replies are routed by id. Timing out only stops the *wait*. MeshCentral has no way to cancel a `runcommands` request, so the process keeps running on the device. Keep `timeout_secs` below the MCP client's own request timeout, split long jobs (Windows Update scans, DISM) into short steps, and kill a runaway process with a follow-up command if needed. If the connection to MeshCentral drops, pending ids are lost.
 
 ## Setup
 
@@ -119,8 +132,8 @@ A static bearer token is a stopgap, not real authentication; see the to-do below
 ## To-do
 
 - **OAuth 2.1 for the HTTP transport.** The MCP specification expects OAuth 2.1 (authorization code with PKCE, protected-resource and authorization-server metadata, dynamic client registration) for remote servers, and it is what remote connectors in Claude clients use. Planned: replace the static bearer token with it, ideally passing sign-in through to MeshCentral so each caller acts as their own MeshCentral user instead of sharing one login.
-- **Test the other shells.** Only `powershell` has been verified live. `cmd`, `sh` and `auto` still need testing on Windows, Linux and macOS devices.
-- Terminals, file transfer and remote-desktop screenshots.
+- **Test the other shells.** Only PowerShell has been verified live, for both `mesh_run_command` and the terminal tools, on Windows. `cmd`, `sh` and `auto` still need testing on Windows, Linux and macOS devices.
+- File transfer and remote-desktop screenshots.
 
 ## Status
 

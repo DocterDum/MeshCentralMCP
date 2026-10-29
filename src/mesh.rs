@@ -27,6 +27,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+use crate::terminal::Terminal;
+
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone)]
@@ -163,7 +165,7 @@ impl Conn {
                     sh.notify.notify_waiters();
                 }
             }
-        } else if matches!(v["action"].as_str(), Some("meshes" | "nodes")) {
+        } else if matches!(v["action"].as_str(), Some("meshes" | "nodes" | "authcookie")) {
             let _ = events.send(v);
         }
     }
@@ -232,6 +234,45 @@ impl Conn {
             }
         }
         Ok((groups.unwrap(), nodes.unwrap()))
+    }
+
+    /// Ask the server for tunnel cookies, tell the agent to join, and return
+    /// the relay URL the terminal connects to. `protocol`: 1 = shell, 6 = PowerShell.
+    async fn tunnel_url(&self, server: &str, node: &str, protocol: u8) -> Result<String> {
+        let mut rx = self.events.subscribe();
+        self.send(&json!({ "action": "authcookie" })).await?;
+        let reply = loop {
+            match timeout(Duration::from_secs(15), rx.recv()).await {
+                Err(_) => bail!("timed out waiting for a terminal cookie"),
+                Ok(Ok(v)) if v["action"] == "authcookie" => break v,
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(broadcast::error::RecvError::Closed)) => bail!("connection closed"),
+            }
+        };
+        let (Some(cookie), Some(rcookie)) = (reply["cookie"].as_str(), reply["rcookie"].as_str()) else {
+            bail!("MeshCentral did not issue a terminal cookie for this login");
+        };
+        let mut idb = [0u8; 6];
+        getrandom::fill(&mut idb).map_err(|e| anyhow::anyhow!("no secure random source: {e}"))?;
+        let id: String = idb.iter().map(|b| format!("{b:02x}")).collect();
+        self.send(&json!({
+            "action": "msg", "nodeid": node, "type": "tunnel", "usage": 1,
+            "value": format!("*/meshrelay.ashx?p={protocol}&nodeid={node}&id={id}&rauth={rcookie}"),
+            "responseid": "terminal"
+        }))
+        .await?;
+        let enc: String = node
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let relay = control_url(server)?.replacen("/control.ashx", "/meshrelay.ashx", 1);
+        Ok(format!("{relay}?browser=1&p={protocol}&nodeid={enc}&id={id}&auth={cookie}"))
     }
 
     async fn run(&self, node: &str, shell: Shell, cmd: &str, wait: Duration) -> Result<Outcome> {
@@ -305,6 +346,12 @@ impl Mesh {
 
     pub async fn inventory(&self) -> Result<(Vec<Group>, Vec<Node>)> {
         self.conn().await?.inventory().await
+    }
+
+    /// Open an interactive terminal on a device. `protocol`: 1 = shell, 6 = PowerShell.
+    pub async fn open_terminal(&self, node: &str, protocol: u8, cols: u32, rows: u32) -> Result<Terminal> {
+        let url = self.conn().await?.tunnel_url(&self.server, node, protocol).await?;
+        Terminal::connect(&url, protocol, cols, rows).await
     }
 
     pub async fn run(&self, node: String, shell: Shell, cmd: String, wait: Duration) -> Result<Outcome> {

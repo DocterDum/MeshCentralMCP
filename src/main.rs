@@ -2,6 +2,7 @@ mod audit;
 mod http;
 mod mesh;
 mod server;
+mod terminal;
 
 use anyhow::{Context, Result};
 use mesh::{Credentials, Mesh};
@@ -35,6 +36,11 @@ async fn main() -> Result<()> {
 
     let cfg = Arc::new(Config {
         audit_path: std::env::var("MESH_AUDIT_LOG").unwrap_or_else(|_| "audit.jsonl".into()),
+        // Open terminal sessions allowed per MCP client session; 0 = unlimited.
+        max_terminals: match std::env::var("MESH_MAX_TERMINALS").ok().filter(|v| !v.trim().is_empty()) {
+            Some(v) => v.trim().parse().context("MESH_MAX_TERMINALS must be a whole number (0 = unlimited)")?,
+            None => 10,
+        },
     });
     let mesh = Arc::new(Mesh::new(
         env("MESH_SERVER_URL")?,

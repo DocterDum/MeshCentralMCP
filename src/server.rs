@@ -2,23 +2,43 @@
 
 use crate::audit;
 use crate::mesh::{Mesh, Outcome, Shell};
+use crate::terminal::{Chunk, Terminal};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::Deserialize;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Config {
     pub audit_path: String,
+    /// Open terminal sessions allowed per MCP client session; 0 = unlimited.
+    pub max_terminals: usize,
+}
+
+/// An open terminal. Sessions belong to one MCP client session, so they close
+/// when that client goes away (the `MeshServer` is dropped).
+struct Session {
+    term: Arc<Terminal>,
+    device: String,
+    opened: Instant,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct Sessions {
+    map: Mutex<HashMap<String, Session>>,
+    counter: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
 pub struct MeshServer {
     mesh: Arc<Mesh>,
     cfg: Arc<Config>,
+    sessions: Arc<Sessions>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -52,6 +72,48 @@ struct GetResultArgs {
     wait_secs: Option<u64>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TerminalOpenArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// "powershell", "cmd", "sh" or "auto" (default: PowerShell on Windows, the login shell elsewhere).
+    shell: Option<String>,
+    /// Terminal width in columns (default 200).
+    cols: Option<u32>,
+    /// Terminal height in rows (default 50).
+    rows: Option<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TerminalSendArgs {
+    /// The session_id returned by mesh_terminal_open.
+    session_id: String,
+    /// Text to type. Control characters work, e.g. "\u0003" is Ctrl-C.
+    input: String,
+    /// Press Enter after the input (default true). Set false for raw keystrokes such as Ctrl-C.
+    enter: Option<bool>,
+    /// Longest to wait for output, in seconds (default 30).
+    wait_secs: Option<u64>,
+    /// Return once output has stopped for this many milliseconds (default 1500).
+    idle_ms: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TerminalReadArgs {
+    /// The session_id returned by mesh_terminal_open.
+    session_id: String,
+    /// Longest to wait for output, in seconds (default 10).
+    wait_secs: Option<u64>,
+    /// Return once output has stopped for this many milliseconds (default 1500).
+    idle_ms: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TerminalCloseArgs {
+    /// The session_id returned by mesh_terminal_open.
+    session_id: String,
+}
+
 fn err(msg: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(msg.into(), None)
 }
@@ -63,7 +125,7 @@ fn internal(e: impl std::fmt::Display) -> ErrorData {
 #[tool_router]
 impl MeshServer {
     pub fn new(mesh: Arc<Mesh>, cfg: Arc<Config>) -> Self {
-        Self { mesh, cfg, tool_router: Self::tool_router() }
+        Self { mesh, cfg, sessions: Arc::default(), tool_router: Self::tool_router() }
     }
 
     #[tool(description = "List MeshCentral device groups.", annotations(read_only_hint = true))]
@@ -148,6 +210,164 @@ impl MeshServer {
     ) -> Result<CallToolResult, ErrorData> {
         let wait = Duration::from_secs(a.wait_secs.unwrap_or(0));
         outcome_text(self.mesh.result(a.command_id, wait).await.map_err(internal)?)
+    }
+
+    #[tool(
+        description = "Open an interactive terminal on a device and return a session_id plus whatever the shell printed on start. It is a real terminal session: state (cd, variables) persists and output comes back raw, prompt included. Unlike mesh_run_command it is not blocked by, and cannot be wedged by, long-running jobs.",
+        annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
+    )]
+    async fn mesh_terminal_open(
+        &self,
+        Parameters(a): Parameters<TerminalOpenArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.check_terminal_cap()?;
+        let want = a.shell.as_deref().unwrap_or("auto").to_ascii_lowercase();
+        let protocol: u8 = match want.as_str() {
+            "powershell" | "ps" => 6,
+            "cmd" | "sh" | "bash" | "linux" => 1,
+            "auto" | "" => {
+                let (_, nodes) = self.mesh.inventory().await.map_err(internal)?;
+                let windows = nodes
+                    .iter()
+                    .find(|n| n.id == a.device)
+                    .is_some_and(|n| n.os.to_lowercase().contains("windows"));
+                if windows { 6 } else { 1 }
+            }
+            other => return Err(err(format!("unknown shell '{other}' (use auto, powershell, cmd or sh)"))),
+        };
+        let term = self
+            .mesh
+            .open_terminal(&a.device, protocol, a.cols.unwrap_or(200), a.rows.unwrap_or(50))
+            .await
+            .map_err(internal)?;
+        let term = Arc::new(term);
+        let id = {
+            let mut map = self.sessions.map.lock().unwrap();
+            self.check_cap_locked(&mut map)?; // another open may have finished while we connected
+            let n = self.sessions.counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let id = format!("term{n}");
+            let now = Instant::now();
+            map.insert(id.clone(), Session { term: term.clone(), device: a.device.clone(), opened: now, last_used: now });
+            id
+        };
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_terminal_open", "node_id": a.device, "session": id, "protocol": protocol }),
+        );
+        let chunk = term.read(Duration::from_millis(1500), Duration::from_secs(10)).await;
+        self.finish_read(&id, chunk, format!("session_id: {id}\n"))
+    }
+
+    #[tool(
+        description = "Type into an open terminal session and return the output that follows (raw, prompt included). Returns once output has arrived and then stopped for idle_ms, or after wait_secs. If a command is still running, call mesh_terminal_read for more. Ctrl-C: input \"\\u0003\" with enter=false.",
+        annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
+    )]
+    async fn mesh_terminal_send(
+        &self,
+        Parameters(a): Parameters<TerminalSendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (term, device) = self.session(&a.session_id)?;
+        let mut text = a.input.clone();
+        if a.enter.unwrap_or(true) {
+            text.push('\r');
+        }
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_terminal_send", "node_id": device, "session": a.session_id, "input": a.input, "enter": a.enter.unwrap_or(true) }),
+        );
+        term.send(&text).await.map_err(internal)?;
+        let chunk = term
+            .read(Duration::from_millis(a.idle_ms.unwrap_or(1500)), Duration::from_secs(a.wait_secs.unwrap_or(30).max(1)))
+            .await;
+        self.finish_read(&a.session_id, chunk, String::new())
+    }
+
+    #[tool(description = "Read more output from an open terminal session without typing anything (for a command still running).")]
+    async fn mesh_terminal_read(
+        &self,
+        Parameters(a): Parameters<TerminalReadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (term, _) = self.session(&a.session_id)?;
+        let chunk = term
+            .read(Duration::from_millis(a.idle_ms.unwrap_or(1500)), Duration::from_secs(a.wait_secs.unwrap_or(10)))
+            .await;
+        self.finish_read(&a.session_id, chunk, String::new())
+    }
+
+    #[tool(description = "Close a terminal session, ending its shell on the device.")]
+    async fn mesh_terminal_close(
+        &self,
+        Parameters(a): Parameters<TerminalCloseArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let removed = self.sessions.map.lock().unwrap().remove(&a.session_id);
+        let Some(s) = removed else {
+            return Err(err(format!("no open terminal session '{}'", a.session_id)));
+        };
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_terminal_close", "node_id": s.device, "session": a.session_id }),
+        );
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("closed {}", a.session_id))]))
+    }
+
+    #[tool(description = "List open terminal sessions with their device, age and idle time.", annotations(read_only_hint = true))]
+    async fn mesh_terminal_list(&self) -> Result<CallToolResult, ErrorData> {
+        let mut map = self.sessions.map.lock().unwrap();
+        map.retain(|_, s| !s.term.is_closed());
+        let mut rows: Vec<String> = map
+            .iter()
+            .map(|(id, s)| {
+                format!("{id} | device: {} | open {}s | idle {}s", s.device, s.opened.elapsed().as_secs(), s.last_used.elapsed().as_secs())
+            })
+            .collect();
+        rows.sort();
+        let text = if rows.is_empty() { "no open terminal sessions".to_string() } else { rows.join("\n") };
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+}
+
+impl MeshServer {
+    fn session(&self, id: &str) -> Result<(Arc<Terminal>, String), ErrorData> {
+        let mut map = self.sessions.map.lock().unwrap();
+        let s = map
+            .get_mut(id)
+            .ok_or_else(|| err(format!("no open terminal session '{id}' (closed, or never opened); see mesh_terminal_list")))?;
+        s.last_used = Instant::now();
+        Ok((s.term.clone(), s.device.clone()))
+    }
+
+    fn check_terminal_cap(&self) -> Result<(), ErrorData> {
+        self.check_cap_locked(&mut self.sessions.map.lock().unwrap())
+    }
+
+    /// Enforce MESH_MAX_TERMINALS (0 = unlimited), forgetting sessions that have closed.
+    fn check_cap_locked(&self, map: &mut HashMap<String, Session>) -> Result<(), ErrorData> {
+        map.retain(|_, s| !s.term.is_closed());
+        let max = self.cfg.max_terminals;
+        if max > 0 && map.len() >= max {
+            return Err(err(format!(
+                "{} terminal sessions are already open (limit {max}, set MESH_MAX_TERMINALS; 0 = unlimited). Close one with mesh_terminal_close; mesh_terminal_list shows them.",
+                map.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Turn a read into tool output, forgetting the session if its terminal closed.
+    fn finish_read(&self, id: &str, c: Chunk, prefix: String) -> Result<CallToolResult, ErrorData> {
+        if c.closed {
+            self.sessions.map.lock().unwrap().remove(id);
+        }
+        let mut text = prefix;
+        if c.text.is_empty() {
+            text.push_str("[no output]");
+        } else {
+            text.push_str(&c.text);
+        }
+        if c.closed {
+            text.push_str("\n[terminal session closed]");
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 }
 
