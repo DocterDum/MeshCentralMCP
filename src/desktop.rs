@@ -304,13 +304,17 @@ impl Desktop {
             bail!("({x}, {y}) is outside the {}x{} screen", self.width, self.height);
         }
         let (press, release) = button.flags();
+        // Move there and let the pointer settle first: some UI (the taskbar, menus) ignores a
+        // press that arrives the instant the pointer does, or one released too quickly.
+        self.send(mouse_msg(0, x, y)).await?;
+        sleep(Duration::from_millis(200)).await;
+        self.send(mouse_msg(0, x, y)).await?;
+        sleep(Duration::from_millis(60)).await;
         for _ in 0..if double { 2 } else { 1 } {
-            self.send(mouse_msg(0, x, y)).await?;
-            sleep(Duration::from_millis(40)).await;
             self.send(mouse_msg(press, x, y)).await?;
-            sleep(Duration::from_millis(40)).await;
+            sleep(Duration::from_millis(100)).await;
             self.send(mouse_msg(release, x, y)).await?;
-            sleep(Duration::from_millis(80)).await;
+            sleep(Duration::from_millis(120)).await;
         }
         Ok(())
     }
