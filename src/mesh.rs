@@ -237,7 +237,7 @@ impl Conn {
     }
 
     /// Ask the server for tunnel cookies, tell the agent to join, and return
-    /// the relay URL the terminal connects to. `protocol`: 1 = shell, 6 = PowerShell.
+    /// the relay URL the client connects to. `protocol`: 1 = shell, 2 = remote desktop, 6 = PowerShell.
     async fn tunnel_url(&self, server: &str, node: &str, protocol: u8) -> Result<String> {
         let mut rx = self.events.subscribe();
         self.send(&json!({ "action": "authcookie" })).await?;
@@ -256,7 +256,7 @@ impl Conn {
         getrandom::fill(&mut idb).map_err(|e| anyhow::anyhow!("no secure random source: {e}"))?;
         let id: String = idb.iter().map(|b| format!("{b:02x}")).collect();
         self.send(&json!({
-            "action": "msg", "nodeid": node, "type": "tunnel", "usage": 1,
+            "action": "msg", "nodeid": node, "type": "tunnel", "usage": if protocol == 2 { 2 } else { 1 },
             "value": format!("*/meshrelay.ashx?p={protocol}&nodeid={node}&id={id}&rauth={rcookie}"),
             "responseid": "terminal"
         }))
@@ -356,6 +356,11 @@ impl Mesh {
 
     pub async fn run(&self, node: String, shell: Shell, cmd: String, wait: Duration) -> Result<Outcome> {
         self.conn().await?.run(&node, shell, &cmd, wait).await
+    }
+
+    /// Relay URL for a remote-desktop (KVM, protocol 2) tunnel to a device; the agent is told to join it.
+    pub async fn desktop_url(&self, node: &str) -> Result<String> {
+        self.conn().await?.tunnel_url(&self.server, node, 2).await
     }
 
     pub async fn result(&self, id: String, wait: Duration) -> Result<Outcome> {

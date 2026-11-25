@@ -17,6 +17,12 @@ Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the sa
 | `mesh_terminal_read` | Read more output from a session (a command still running) |
 | `mesh_terminal_close` | Close a session |
 | `mesh_terminal_list` | List open sessions |
+| `mesh_screenshot` | Screenshot of the device's screen, over MeshCentral's remote-desktop channel |
+| `mesh_click` | Click or double-click at screen pixel coordinates (left, right or middle button) |
+| `mesh_type` | Type text, with an optional per-character delay (newline = Enter, tab = Tab) |
+| `mesh_key` | Press a key, optionally with ctrl / alt / shift / win held |
+
+The screen tools use MeshCentral's remote-desktop protocol (the web UI's Desktop tab) and open a fresh tunnel on each call. If the device group requires the user's consent for remote desktop, the person at the PC has to accept each time (`wait_secs`, default 30, is how long to wait). Click coordinates are in the screenshot's pixels, which are the device's real screen pixels. Only the primary display is captured.
 
 ### Terminals
 

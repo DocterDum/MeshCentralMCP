@@ -1,7 +1,9 @@
 ﻿//! MCP tool surface. Transport-agnostic: main.rs serves this over stdio or HTTP.
 
 use crate::audit;
+use crate::desktop::{Button, Desktop};
 use crate::mesh::{Mesh, Outcome, Shell};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use crate::terminal::{Chunk, Terminal};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -113,6 +115,54 @@ struct TerminalReadArgs {
 struct TerminalCloseArgs {
     /// The session_id returned by mesh_terminal_open.
     session_id: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ScreenshotArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// Longest to wait for the device to join the remote-desktop session, in seconds (default 30).
+    wait_secs: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ClickArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// Horizontal position in screen pixels, as in mesh_screenshot.
+    x: u16,
+    /// Vertical position in screen pixels, as in mesh_screenshot.
+    y: u16,
+    /// "left" (default), "right" or "middle".
+    button: Option<String>,
+    /// Double-click (default false).
+    double: Option<bool>,
+    /// Longest to wait for the device to join the remote-desktop session, in seconds (default 30).
+    wait_secs: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TypeArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// Text to type. A newline presses Enter and a tab presses Tab.
+    text: String,
+    /// Pause after each character, in milliseconds (default none).
+    delay_ms: Option<u64>,
+    /// Longest to wait for the device to join the remote-desktop session, in seconds (default 30).
+    wait_secs: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct KeyArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// Key to press: a letter or digit, f1-f12, enter, tab, escape, backspace, space, delete, insert, home, end, pageup, pagedown, up, down, left, right.
+    key: String,
+    /// Modifiers to hold while pressing it: ctrl, alt, shift, win.
+    modifiers: Option<Vec<String>>,
+    /// Longest to wait for the device to join the remote-desktop session, in seconds (default 30).
+    wait_secs: Option<u64>,
 }
 
 fn err(msg: impl Into<String>) -> ErrorData {
@@ -311,6 +361,87 @@ impl MeshServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(format!("closed {}", a.session_id))]))
     }
 
+    #[tool(
+        description = "Take a screenshot of a device's screen (its logged-in desktop) over MeshCentral's remote-desktop channel. Coordinates for mesh_click are in this image's pixels, which are the device's real screen pixels, though a client may display a scaled copy."
+    )]
+    async fn mesh_screenshot(
+        &self,
+        Parameters(a): Parameters<ScreenshotArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let result = async {
+            let mut d = self.open_desktop(&a.device, a.wait_secs).await?;
+            let shot = d.screenshot(Duration::from_secs(25)).await.map_err(internal);
+            d.finish().await;
+            shot
+        }
+        .await;
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_screenshot", "node_id": a.device, "ok": result.is_ok(), "ms": started.elapsed().as_millis() as u64 }),
+        );
+        let shot = result?;
+        let text = format!("Screen is {}x{} pixels.", shot.width, shot.height);
+        Ok(CallToolResult::success(vec![
+            ContentBlock::text(text),
+            ContentBlock::image(B64.encode(&shot.jpeg), "image/jpeg"),
+        ]))
+    }
+
+    #[tool(description = "Click (or double-click) a position on a device's screen. x and y are screen pixels, as in mesh_screenshot.")]
+    async fn mesh_click(&self, Parameters(a): Parameters<ClickArgs>) -> Result<CallToolResult, ErrorData> {
+        let button = Button::parse(a.button.as_deref().unwrap_or("left")).map_err(|e| err(e.to_string()))?;
+        let result = async {
+            let mut d = self.open_desktop(&a.device, a.wait_secs).await?;
+            let r = d.click(a.x, a.y, button, a.double.unwrap_or(false)).await.map_err(|e| err(e.to_string()));
+            d.finish().await;
+            r
+        }
+        .await;
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_click", "node_id": a.device, "x": a.x, "y": a.y, "button": a.button, "double": a.double.unwrap_or(false), "ok": result.is_ok() }),
+        );
+        result?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("clicked ({}, {})", a.x, a.y))]))
+    }
+
+    #[tool(description = "Type text into a device's screen, one character at a time, with an optional delay after each. Goes to whatever has keyboard focus. A newline presses Enter, a tab presses Tab.")]
+    async fn mesh_type(&self, Parameters(a): Parameters<TypeArgs>) -> Result<CallToolResult, ErrorData> {
+        let delay = a.delay_ms.map(Duration::from_millis);
+        let result = async {
+            let mut d = self.open_desktop(&a.device, a.wait_secs).await?;
+            let r = d.type_text(&a.text, delay).await.map_err(internal);
+            d.finish().await;
+            r
+        }
+        .await;
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_type", "node_id": a.device, "text": a.text, "delay_ms": a.delay_ms, "ok": result.is_ok() }),
+        );
+        result?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("typed {} characters", a.text.chars().count()))]))
+    }
+
+    #[tool(description = "Press a key on a device's screen, optionally holding modifiers, e.g. key \"c\" with modifiers [\"ctrl\"], or key \"enter\".")]
+    async fn mesh_key(&self, Parameters(a): Parameters<KeyArgs>) -> Result<CallToolResult, ErrorData> {
+        let mods = a.modifiers.clone().unwrap_or_default();
+        let result = async {
+            let mut d = self.open_desktop(&a.device, a.wait_secs).await?;
+            let r = d.key(&a.key, &mods).await.map_err(|e| err(e.to_string()));
+            d.finish().await;
+            r
+        }
+        .await;
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_key", "node_id": a.device, "key": a.key, "modifiers": mods, "ok": result.is_ok() }),
+        );
+        result?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("pressed {}", a.key))]))
+    }
+
     #[tool(description = "List open terminal sessions with their device, age and idle time.", annotations(read_only_hint = true))]
     async fn mesh_terminal_list(&self) -> Result<CallToolResult, ErrorData> {
         let mut map = self.cfg.sessions.map.lock().unwrap();
@@ -328,6 +459,26 @@ impl MeshServer {
 }
 
 impl MeshServer {
+    /// Open a remote-desktop tunnel to a device and wait for its screen.
+    async fn open_desktop(&self, device: &str, wait_secs: Option<u64>) -> Result<Desktop, ErrorData> {
+        let wait = Duration::from_secs(wait_secs.unwrap_or(30).max(1));
+        // A tunnel opened right after another can be dropped while the agent is still
+        // closing the last one; try once more in that case.
+        let mut last = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let url = self.mesh.desktop_url(device).await.map_err(internal)?;
+            match Desktop::connect(&url, wait).await {
+                Ok(d) => return Ok(d),
+                Err(e) if e.to_string().contains("closed") => last = Some(e),
+                Err(e) => return Err(internal(e)),
+            }
+        }
+        Err(internal(last.unwrap()))
+    }
+
     fn session(&self, id: &str) -> Result<(Arc<Terminal>, String), ErrorData> {
         let mut map = self.cfg.sessions.map.lock().unwrap();
         let s = map
