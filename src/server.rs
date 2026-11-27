@@ -165,6 +165,12 @@ struct KeyArgs {
     wait_secs: Option<u64>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct DeviceDetailsArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+}
+
 fn err(msg: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(msg.into(), None)
 }
@@ -359,6 +365,35 @@ impl MeshServer {
             serde_json::json!({ "tool": "mesh_terminal_close", "node_id": s.device, "session": a.session_id }),
         );
         Ok(CallToolResult::success(vec![ContentBlock::text(format!("closed {}", a.session_id))]))
+    }
+
+    #[tool(
+        description = "Show a device's system and hardware details, as on MeshCentral's Details tab: OS, agent, network adapters, BIOS, motherboard, CPU, GPU, RAM, storage and volumes. This is the server's stored copy, not a live read, so it can lag the device; the network section says when it was last updated.",
+        annotations(read_only_hint = true)
+    )]
+    async fn mesh_device_details(
+        &self,
+        Parameters(a): Parameters<DeviceDetailsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (sys, net) = self.mesh.device_details(&a.device).await.map_err(internal)?;
+        let fallback = if sys.is_none() {
+            let (_, nodes) = self.mesh.inventory().await.map_err(internal)?;
+            nodes.into_iter().find(|n| n.id == a.device)
+        } else {
+            None
+        };
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({ "tool": "mesh_device_details", "node_id": a.device, "found": sys.is_some() || net.is_some() }),
+        );
+        if sys.is_none() && net.is_none() && fallback.is_none() {
+            return Err(err("no details for that device (unknown id, or this account lacks the device-details right)"));
+        }
+        let mut text = crate::details::render(sys.as_ref(), net.as_ref(), fallback.as_ref());
+        if sys.is_none() {
+            text.push_str("\n\n(The server has no stored hardware inventory for this device yet.)");
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(

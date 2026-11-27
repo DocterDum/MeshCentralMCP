@@ -17,6 +17,7 @@ Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the sa
 | `mesh_terminal_read` | Read more output from a session (a command still running) |
 | `mesh_terminal_close` | Close a session |
 | `mesh_terminal_list` | List open sessions |
+| `mesh_device_details` | OS, agent, network adapters, BIOS, motherboard, CPU, GPU, RAM, storage and volumes, as on MeshCentral's Details tab (the server's stored copy, not a live read; BitLocker recovery keys are never included) |
 | `mesh_screenshot` | Screenshot of the device's screen, over MeshCentral's remote-desktop channel |
 | `mesh_click` | Click or double-click at screen pixel coordinates (left, right or middle button) |
 | `mesh_type` | Type text, with an optional per-character delay (newline = Enter, tab = Tab) |

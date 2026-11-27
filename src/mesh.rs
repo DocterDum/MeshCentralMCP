@@ -165,7 +165,7 @@ impl Conn {
                     sh.notify.notify_waiters();
                 }
             }
-        } else if matches!(v["action"].as_str(), Some("meshes" | "nodes" | "authcookie")) {
+        } else if matches!(v["action"].as_str(), Some("meshes" | "nodes" | "authcookie" | "getsysinfo" | "getnetworkinfo")) {
             let _ = events.send(v);
         }
     }
@@ -234,6 +234,44 @@ impl Conn {
             }
         }
         Ok((groups.unwrap(), nodes.unwrap()))
+    }
+
+    /// The server's stored system and network details for a device. Either is
+    /// `None` if the server holds nothing for it (or the account lacks the
+    /// "device details" right). The `meshctrl` response id is left out on purpose:
+    /// it makes the server add BitLocker recovery keys for admin accounts.
+    async fn device_details(&self, node: &str) -> Result<(Option<Value>, Option<Value>)> {
+        let mut rx = self.events.subscribe();
+        self.send(&json!({ "action": "getsysinfo", "nodeid": node, "nodeinfo": true })).await?;
+        self.send(&json!({ "action": "getnetworkinfo", "nodeid": node })).await?;
+        let (mut sys, mut net) = (None, None);
+        let (mut got_sys, mut got_net) = (false, false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(got_sys && got_net) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let v = match timeout(left, rx.recv()).await {
+                Err(_) => bail!("timed out waiting for the device details"),
+                Ok(Ok(v)) => v,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => bail!("connection closed"),
+            };
+            if v["nodeid"] != node {
+                continue;
+            }
+            let usable = v["noinfo"] != true;
+            match v["action"].as_str() {
+                Some("getsysinfo") => {
+                    got_sys = true;
+                    sys = usable.then_some(v);
+                }
+                Some("getnetworkinfo") => {
+                    got_net = true;
+                    net = usable.then_some(v);
+                }
+                _ => {}
+            }
+        }
+        Ok((sys, net))
     }
 
     /// Ask the server for tunnel cookies, tell the agent to join, and return
@@ -356,6 +394,10 @@ impl Mesh {
 
     pub async fn run(&self, node: String, shell: Shell, cmd: String, wait: Duration) -> Result<Outcome> {
         self.conn().await?.run(&node, shell, &cmd, wait).await
+    }
+
+    pub async fn device_details(&self, node: &str) -> Result<(Option<Value>, Option<Value>)> {
+        self.conn().await?.device_details(node).await
     }
 
     /// Relay URL for a remote-desktop (KVM, protocol 2) tunnel to a device; the agent is told to join it.
