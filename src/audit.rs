@@ -1,6 +1,6 @@
 //! Append-only JSONL audit log of every device-touching call.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,11 @@ pub fn log(path: &str, entry: Value) {
     if let (Some(l), Some(e)) = (line.as_object_mut(), entry.as_object()) {
         l.extend(e.clone());
     }
-    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         Ok(mut f) => {
             let _ = writeln!(f, "{line}");
         }

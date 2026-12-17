@@ -9,23 +9,23 @@
 //! replies by id, so waiting for a command never holds a lock and a slow
 //! command can't block other requests.
 
-use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::terminal::Terminal;
 
@@ -53,6 +53,7 @@ pub struct Node {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(clippy::enum_variant_names)] // "PowerShell" is the product's name
 pub enum Shell {
     Auto = 0,
     Cmd = 1,
@@ -152,7 +153,13 @@ impl Conn {
             sh.dead.store(true, Ordering::SeqCst);
             sh.notify.notify_waiters();
         });
-        Ok(Self { sink: Mutex::new(sink), shared, counter: AtomicU64::new(0), events, reader })
+        Ok(Self {
+            sink: Mutex::new(sink),
+            shared,
+            counter: AtomicU64::new(0),
+            events,
+            reader,
+        })
     }
 
     fn dispatch(sh: &Shared, events: &broadcast::Sender<Value>, v: Value) {
@@ -165,8 +172,60 @@ impl Conn {
                     sh.notify.notify_waiters();
                 }
             }
-        } else if matches!(v["action"].as_str(), Some("meshes" | "nodes" | "authcookie" | "getsysinfo" | "getnetworkinfo")) {
+        } else if matches!(
+            v["action"].as_str(),
+            Some("meshes" | "nodes" | "authcookie" | "getsysinfo" | "getnetworkinfo")
+        ) || (v["action"] == "msg"
+            && matches!(v["type"].as_str(), Some("getclip" | "setclip")))
+        {
             let _ = events.send(v);
+        }
+    }
+
+    /// Wait for a clipboard reply from `node`. `None` on timeout.
+    async fn clip_reply(
+        rx: &mut broadcast::Receiver<Value>,
+        node: &str,
+        kind: &str,
+    ) -> Result<Option<Value>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let v = match timeout(left, rx.recv()).await {
+                Err(_) => return Ok(None),
+                Ok(Ok(v)) => v,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => bail!("connection closed"),
+            };
+            if v["action"] == "msg" && v["type"] == kind && v["nodeid"] == node {
+                return Ok(Some(v));
+            }
+        }
+    }
+
+    /// Text on the clipboard of the device's logged-in user. `None` when the
+    /// agent doesn't answer, which is what it does for an empty clipboard or when
+    /// nobody is logged in.
+    async fn clipboard_get(&self, node: &str) -> Result<Option<String>> {
+        let mut rx = self.events.subscribe();
+        self.send(&json!({ "action": "msg", "type": "getclip", "nodeid": node, "tag": 1 }))
+            .await?;
+        Ok(Self::clip_reply(&mut rx, node, "getclip")
+            .await?
+            .and_then(|v| v["data"].as_str().map(str::to_string)))
+    }
+
+    /// Put text on the clipboard of the device's logged-in user.
+    async fn clipboard_set(&self, node: &str, text: &str) -> Result<()> {
+        let mut rx = self.events.subscribe();
+        self.send(&json!({ "action": "msg", "type": "setclip", "nodeid": node, "data": text }))
+            .await?;
+        match Self::clip_reply(&mut rx, node, "setclip").await? {
+            Some(v) if v["success"] == true => Ok(()),
+            Some(_) => bail!("the device refused to set its clipboard"),
+            None => bail!(
+                "the device did not confirm the clipboard was set (no logged-in user, or no remote-control rights)"
+            ),
         }
     }
 
@@ -175,11 +234,19 @@ impl Conn {
     }
 
     fn next_id(&self, prefix: &str) -> String {
-        format!("{prefix}{}", self.counter.fetch_add(1, Ordering::SeqCst) + 1)
+        format!(
+            "{prefix}{}",
+            self.counter.fetch_add(1, Ordering::SeqCst) + 1
+        )
     }
 
     async fn send(&self, v: &Value) -> Result<()> {
-        let res = self.sink.lock().await.send(Message::Text(v.to_string().into())).await;
+        let res = self
+            .sink
+            .lock()
+            .await
+            .send(Message::Text(v.to_string().into()))
+            .await;
         if res.is_err() {
             self.shared.dead.store(true, Ordering::SeqCst);
         }
@@ -190,7 +257,8 @@ impl Conn {
         let mut rx = self.events.subscribe();
         let rid = self.next_id("inv");
         self.send(&json!({ "action": "meshes" })).await?;
-        self.send(&json!({ "action": "nodes", "responseid": rid })).await?;
+        self.send(&json!({ "action": "nodes", "responseid": rid }))
+            .await?;
         let (mut groups, mut nodes) = (None, None);
         let deadline = Instant::now() + Duration::from_secs(20);
         while groups.is_none() || nodes.is_none() {
@@ -242,8 +310,10 @@ impl Conn {
     /// it makes the server add BitLocker recovery keys for admin accounts.
     async fn device_details(&self, node: &str) -> Result<(Option<Value>, Option<Value>)> {
         let mut rx = self.events.subscribe();
-        self.send(&json!({ "action": "getsysinfo", "nodeid": node, "nodeinfo": true })).await?;
-        self.send(&json!({ "action": "getnetworkinfo", "nodeid": node })).await?;
+        self.send(&json!({ "action": "getsysinfo", "nodeid": node, "nodeinfo": true }))
+            .await?;
+        self.send(&json!({ "action": "getnetworkinfo", "nodeid": node }))
+            .await?;
         let (mut sys, mut net) = (None, None);
         let (mut got_sys, mut got_net) = (false, false);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -287,7 +357,8 @@ impl Conn {
                 Ok(Err(broadcast::error::RecvError::Closed)) => bail!("connection closed"),
             }
         };
-        let (Some(cookie), Some(rcookie)) = (reply["cookie"].as_str(), reply["rcookie"].as_str()) else {
+        let (Some(cookie), Some(rcookie)) = (reply["cookie"].as_str(), reply["rcookie"].as_str())
+        else {
             bail!("MeshCentral did not issue a terminal cookie for this login");
         };
         let mut idb = [0u8; 6];
@@ -310,12 +381,18 @@ impl Conn {
             })
             .collect();
         let relay = control_url(server)?.replacen("/control.ashx", "/meshrelay.ashx", 1);
-        Ok(format!("{relay}?browser=1&p={protocol}&nodeid={enc}&id={id}&auth={cookie}"))
+        Ok(format!(
+            "{relay}?browser=1&p={protocol}&nodeid={enc}&id={id}&auth={cookie}"
+        ))
     }
 
     async fn run(&self, node: &str, shell: Shell, cmd: &str, wait: Duration) -> Result<Outcome> {
         let rid = self.next_id("run");
-        self.shared.results.lock().unwrap().insert(rid.clone(), None);
+        self.shared
+            .results
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), None);
         let sent = self
             .send(&json!({
                 "action": "runcommands", "nodeids": [node], "type": shell as u32,
@@ -339,7 +416,9 @@ impl Conn {
             {
                 let mut results = self.shared.results.lock().unwrap();
                 match results.get(&rid) {
-                    None => bail!("unknown command id '{rid}' (already collected, or the connection was reset since)"),
+                    None => bail!(
+                        "unknown command id '{rid}' (already collected, or the connection was reset since)"
+                    ),
                     Some(Some(_)) => {
                         let out = results.remove(&rid).flatten().unwrap_or_default();
                         return Ok(Outcome::Done(out));
@@ -348,7 +427,9 @@ impl Conn {
                 }
             }
             if self.is_dead() {
-                bail!("connection to MeshCentral lost; the command's output can no longer be collected");
+                bail!(
+                    "connection to MeshCentral lost; the command's output can no longer be collected"
+                );
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if timeout(left, notified).await.is_err() {
@@ -367,7 +448,11 @@ pub struct Mesh {
 
 impl Mesh {
     pub fn new(server: String, creds: Credentials) -> Self {
-        Self { server, creds, conn: Mutex::new(None) }
+        Self {
+            server,
+            creds,
+            conn: Mutex::new(None),
+        }
     }
 
     /// The live connection, reconnecting if the last one died. The lock is held
@@ -387,17 +472,41 @@ impl Mesh {
     }
 
     /// Open an interactive terminal on a device. `protocol`: 1 = shell, 6 = PowerShell.
-    pub async fn open_terminal(&self, node: &str, protocol: u8, cols: u32, rows: u32) -> Result<Terminal> {
-        let url = self.conn().await?.tunnel_url(&self.server, node, protocol).await?;
+    pub async fn open_terminal(
+        &self,
+        node: &str,
+        protocol: u8,
+        cols: u32,
+        rows: u32,
+    ) -> Result<Terminal> {
+        let url = self
+            .conn()
+            .await?
+            .tunnel_url(&self.server, node, protocol)
+            .await?;
         Terminal::connect(&url, protocol, cols, rows).await
     }
 
-    pub async fn run(&self, node: String, shell: Shell, cmd: String, wait: Duration) -> Result<Outcome> {
+    pub async fn run(
+        &self,
+        node: String,
+        shell: Shell,
+        cmd: String,
+        wait: Duration,
+    ) -> Result<Outcome> {
         self.conn().await?.run(&node, shell, &cmd, wait).await
     }
 
     pub async fn device_details(&self, node: &str) -> Result<(Option<Value>, Option<Value>)> {
         self.conn().await?.device_details(node).await
+    }
+
+    pub async fn clipboard_get(&self, node: &str) -> Result<Option<String>> {
+        self.conn().await?.clipboard_get(node).await
+    }
+
+    pub async fn clipboard_set(&self, node: &str, text: &str) -> Result<()> {
+        self.conn().await?.clipboard_set(node, text).await
     }
 
     /// Relay URL for a file-transfer (protocol 5) tunnel to a device; the agent is told to join it.

@@ -8,7 +8,7 @@
 //! the agent's single `runcommands` slot, so a stuck job there can't block it,
 //! and a runaway process can be stopped with Ctrl-C.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
@@ -21,8 +21,8 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use vt100::capture::{basic_formatted_to_plain, BasicFormattedCaptureState, RowContents};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use vt100::capture::{BasicFormattedCaptureState, RowContents, basic_formatted_to_plain};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -43,7 +43,8 @@ impl vt100::Callbacks for History {
             return; // full-screen programs are read from the screen, not the history
         }
         let mut formatted = String::new();
-        let _ = row.write_formatted_basic(&mut formatted, &mut BasicFormattedCaptureState::default());
+        let _ =
+            row.write_formatted_basic(&mut formatted, &mut BasicFormattedCaptureState::default());
         let plain: String = basic_formatted_to_plain(&formatted).collect();
         self.lines.push_back(plain.trim_end().to_string());
         if self.lines.len() > MAX_HISTORY {
@@ -70,20 +71,36 @@ impl Emu {
     fn take_new(&mut self) -> String {
         self.dirty = false;
         let cols = self.parser.screen().size().1.get();
-        let mut screen: Vec<String> =
-            self.parser.screen().rows(0, cols).map(|r| r.trim_end().to_string()).collect();
+        let mut screen: Vec<String> = self
+            .parser
+            .screen()
+            .rows(0, cols)
+            .map(|r| r.trim_end().to_string())
+            .collect();
         while screen.last().is_some_and(|l| l.is_empty()) {
             screen.pop();
         }
 
         let hist = self.parser.callbacks();
         let scrolled_total = hist.dropped + hist.lines.len();
-        let (start_abs, prev): (usize, &[String]) =
-            if self.prev_abs >= hist.dropped { (self.prev_abs, &self.prev_screen) } else { (hist.dropped, &[]) };
-        let mut now: Vec<&str> = hist.lines.iter().skip(start_abs - hist.dropped).map(String::as_str).collect();
+        let (start_abs, prev): (usize, &[String]) = if self.prev_abs >= hist.dropped {
+            (self.prev_abs, &self.prev_screen)
+        } else {
+            (hist.dropped, &[])
+        };
+        let mut now: Vec<&str> = hist
+            .lines
+            .iter()
+            .skip(start_abs - hist.dropped)
+            .map(String::as_str)
+            .collect();
         now.extend(screen.iter().map(String::as_str));
 
-        let mut same = prev.iter().zip(&now).take_while(|(a, b)| a.as_str() == **b).count();
+        let mut same = prev
+            .iter()
+            .zip(&now)
+            .take_while(|(a, b)| a.as_str() == **b)
+            .count();
         // Some consoles repaint the whole screen shifted up instead of scrolling it, so
         // the old screen reappears moved up. If its lines (bar the last, the prompt,
         // which changes as it's typed on) now start the screen, they've been seen.
@@ -176,7 +193,9 @@ impl Terminal {
                                 );
                                 let mut s = sk.lock().await;
                                 if s.send(Message::Text(opts.into())).await.is_err()
-                                    || s.send(Message::Text(protocol.to_string().into())).await.is_err()
+                                    || s.send(Message::Text(protocol.to_string().into()))
+                                        .await
+                                        .is_err()
                                 {
                                     break;
                                 }
@@ -208,7 +227,11 @@ impl Terminal {
             inn.notify.notify_waiters();
         });
 
-        let term = Self { sink, inner, reader };
+        let term = Self {
+            sink,
+            inner,
+            reader,
+        };
         term.wait_ready(Duration::from_secs(25)).await?;
         Ok(term)
     }
@@ -231,7 +254,9 @@ impl Terminal {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if timeout(left, notified).await.is_err() {
-                bail!("the agent didn't join the terminal tunnel in time (device offline, or terminal not permitted)");
+                bail!(
+                    "the agent didn't join the terminal tunnel in time (device offline, or terminal not permitted)"
+                );
             }
         }
     }

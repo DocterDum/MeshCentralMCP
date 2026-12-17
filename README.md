@@ -2,54 +2,120 @@
 
 An MCP server that lets an AI assistant (Claude) troubleshoot devices managed by [MeshCentral](https://github.com/Ylianst/MeshCentral). Commands are approved one by one in the MCP client (for example Claude Code's tool prompt).
 
-Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the same channel its web UI uses, logged in with a login token. Nothing is exposed on customer PCs: they keep using their existing agent connection.
+Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the same channel its web UI uses, logged in with a login token. Nothing is exposed on customer PCs: they keep using their existing agent connection. One server process can serve several MeshCentral servers at once.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `mesh_list_groups` | List device groups |
-| `mesh_list_devices` | List devices (filter by group, name, online) |
-| `mesh_run_command` | Run a CMD / PowerShell / shell command on a device (by id) and return its output |
-| `mesh_get_result` | Collect the output of a command that was still running when the wait ended |
-| `mesh_terminal_open` | Open an interactive terminal (PowerShell, cmd or sh) on a device; returns a session id |
-| `mesh_terminal_send` | Type into a session and return the output that follows, raw, prompt included |
-| `mesh_terminal_read` | Read more output from a session (a command still running) |
-| `mesh_terminal_close` | Close a session |
-| `mesh_terminal_list` | List open sessions |
+| `mesh_list_groups` | List device groups and how many devices each has |
+| `mesh_list_devices` | List devices with id, group, online status and OS. Filters: `group`, `name_contains`, `online_only`, `instance` |
 | `mesh_device_details` | OS, agent, network adapters, BIOS, motherboard, CPU, GPU, RAM, storage and volumes, as on MeshCentral's Details tab (the server's stored copy, not a live read; BitLocker recovery keys are never included) |
-| `mesh_file_download` | Download a file from a device: saved to a path on the machine running the MCP server (`save_to`), or returned as text |
-| `mesh_file_upload` | Upload a file to a device (`local_path` on the MCP server's machine, or text `content`), replacing any file at that path |
-| `mesh_screenshot` | Screenshot of the device's screen, over MeshCentral's remote-desktop channel |
-| `mesh_click` | Click or double-click at screen pixel coordinates (left, right or middle button) |
-| `mesh_type` | Type text, with an optional per-character delay (newline = Enter, tab = Tab) |
-| `mesh_key` | Press a key, optionally with ctrl / alt / shift / win held |
+| `mesh_run_command` | Run a command (`shell`: auto, cmd, powershell or sh) and return its output |
+| `mesh_get_result` | Collect the output of a command that was still running when the wait ended |
+| `mesh_terminal` | Interactive shell. `action`: `open`, `send`, `read`, `close`, `list` |
+| `mesh_files` | Files on a device. `action`: `list`, `download`, `upload`, `delete`, `rename`, `mkdir` |
+| `mesh_desktop` | See and control the screen. Runs a list of `steps`: `screenshot`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`, `clipboard_get`, `clipboard_set` |
 
-The screen tools use MeshCentral's remote-desktop protocol (the web UI's Desktop tab) and open a fresh tunnel on each call. If the device group requires the user's consent for remote desktop, the person at the PC has to accept each time (`wait_secs`, default 30, is how long to wait). Click coordinates are in the screenshot's pixels, which are the device's real screen pixels. Only the primary display is captured.
+Devices are addressed by their MeshCentral id (shown by `mesh_list_devices`), since names are not unique. The server sees whatever the MeshCentral account behind the login token can see. Every command, terminal input, file operation and desktop action is appended to the audit log (`audit.jsonl`).
+
+### Commands
+
+`mesh_run_command` waits up to `timeout_secs` (default 60) for output. If the command outlives the wait it returns a command id, and `mesh_get_result` collects the output later (`wait_secs` to wait for it). Pending ids are kept only while the server process runs and its MeshCentral connection stays up.
+
+Timing out only stops the *wait*. MeshCentral can't cancel a `runcommands` request, so the process keeps running on the device. The agent also runs only one `runcommands` job at a time and silently drops any that arrive while it is busy, so a stuck job blocks every later command on that device until it exits or the agent restarts. Keep `timeout_secs` below the MCP client's own request timeout, split long jobs (Windows Update scans, DISM) into short steps, and use `mesh_terminal` for anything long-running or interactive. Waiting doesn't block other tool calls.
 
 ### Terminals
 
-The terminal tools open a real shell through MeshCentral's relay tunnel, the same route as the web UI's terminal. State (`cd`, variables) persists between calls. A console sends drawing instructions (cursor moves, overwrites, colours), not plain text, so the server runs a terminal emulator (the `vt100` crate, doing the job xterm.js does in the web UI) and returns the plain text of what the screen showed: no escape codes, overwritten text resolved, progress bars at their final state. Each read returns what is new since the last one: lines that scrolled off, plus the screen from its first changed line, prompt included. Claude decides a command is finished when the prompt returns. `mesh_terminal_send` returns once output has arrived and then been quiet for `idle_ms` (default 1500), or after `wait_secs` (default 30); use `mesh_terminal_read` for a job that is still going. Ctrl-C is `input: ""` with `enter: false`. Up to 20,000 scrolled-off lines are kept per session.
+`mesh_terminal` opens a real shell through MeshCentral's relay tunnel, the same route as the web UI's terminal, and isn't affected by a busy `runcommands` slot, so it can also stop a runaway process.
 
-Unlike `mesh_run_command`, terminals don't use the agent's `runcommands` slot. The agent runs only one `runcommands` job at a time and silently drops any that arrive while it is busy, so a stuck job there blocks every later command on that device until it exits or the agent restarts. A terminal is not affected, and a runaway process can be stopped from it.
+- `open` (`device`, optional `shell`: powershell, cmd, sh or auto; `cols`, `rows`) returns a `session_id` and the first output.
+- `send` types `input` (Enter added unless `enter: false`) and returns the output that follows. It returns once output has arrived and then been quiet for `idle_ms` (default 1500), or after `wait_secs` (default 30). Ctrl-C is `input: "\u0003"` with `enter: false`.
+- `read` gets more output from a command still running. `close` ends the shell. `list` shows open sessions.
 
-Sessions are server-wide, not tied to an MCP client session (some clients open a fresh MCP session for every tool call, which would otherwise kill them). A session ends when `mesh_terminal_close` is called, when the shell exits, when the device drops, or when the server stops. There is no idle timeout; `mesh_terminal_list` shows what is open. At most `MESH_MAX_TERMINALS` (default 10, `0` = unlimited) can be open at once. Every open, input and close is written to the audit log.
+State (`cd`, variables) persists between calls. The server runs a terminal emulator (the `vt100` crate) and returns the plain text the screen showed: no escape codes, overwritten text resolved, progress bars at their final state. Each read returns what is new since the last one, prompt included. Up to 20,000 scrolled-off lines are kept per session.
 
-The server sees whatever the MeshCentral account behind the login token can see. Every command is appended to `audit.jsonl`. Devices are addressed by their MeshCentral id (shown by `mesh_list_devices`), since names are not unique. If a command outlives its wait (default 60s), `mesh_run_command` returns a command id and the output can be collected later with `mesh_get_result`; pending ids are kept only while the server process is running.
+Sessions are server-wide, not tied to an MCP client session (some clients open a fresh MCP session for every call). A session ends when it is closed, the shell exits, the device drops or the server stops. There is no idle timeout. At most `MESH_MAX_TERMINALS` (default 10, `0` = unlimited) can be open at once.
 
-For anything long-running or interactive, prefer the terminal tools (below). Waiting for a command doesn't block other tool calls: they share one MeshCentral connection, but replies are routed by id. Timing out only stops the *wait*. MeshCentral has no way to cancel a `runcommands` request, so the process keeps running on the device. Keep `timeout_secs` below the MCP client's own request timeout, split long jobs (Windows Update scans, DISM) into short steps, and kill a runaway process with a follow-up command if needed. If the connection to MeshCentral drops, pending ids are lost.
+### Files
+
+`mesh_files` uses MeshCentral's file tunnel. Paths are full device paths; on Windows, `list` with an empty path shows the drives. `download` saves to `save_to` on the machine running the MCP server, or returns the file as text without it (binary files need `save_to`). `upload` sends `local_path` (on the MCP server's machine) or text `content`, replacing any file at `path`. `delete` takes `recursive` for a folder with contents; `rename` takes `new_name` (same folder).
+
+### Desktop
+
+`mesh_desktop` uses MeshCentral's remote-desktop protocol (the web UI's Desktop tab). One call runs a list of steps, for example `[{"action":"click","x":100,"y":200},{"action":"type","text":"hello"},{"action":"screenshot"}]`; with no steps it takes a screenshot.
+
+| Step | Options |
+|---|---|
+| `screenshot` | `region` = [x, y, width, height] crops at full resolution (for small text); `max_width` shrinks the image |
+| `click` | `x`, `y`, `button` (left, right, middle), `double`, `hold_ms` |
+| `move` | `x`, `y` (hover) |
+| `drag` | `from`, `to` = [x, y], `button`, `duration_ms` (default 500) |
+| `scroll` | `x`, `y`, `notches` (positive up, negative down) |
+| `type` | `text` (newline = Enter, tab = Tab), `delay_ms` per character (default 10) |
+| `key` | `key`: a key or combination such as `enter`, `f5`, `ctrl+c`, `ctrl+shift+esc`, `win+r`, `ctrl+alt+del` (the real secure sequence); `hold_ms` |
+| `wait` | `ms` to pause before the next step |
+| `clipboard_get` / `clipboard_set` | read the logged-in user's clipboard text, or set it to `text` |
+
+Coordinates are screen pixels of the monitor shown. `display` picks it on multi-monitor devices: `0` = all monitors as one image, `1`-`N` = one monitor; the choice is remembered per device. The connection is kept open between calls, so a consent prompt (if the device group requires one) shows once; `wait_secs` (default 30) is how long to wait for the device to join. It is closed after `MESH_DESKTOP_IDLE_SECS` (default 120) without use.
 
 ## Setup
 
 1. In MeshCentral, create a login token (My Account).
-2. Copy `.env.example` to `.env` and fill it in.
-3. Build: `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
+2. Get the binary: download it from [Releases](https://github.com/DocterDum/MeshCentralMCP/releases), or build it with `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
+3. Run `meshcentral-mcp init` to create a settings file in the per-user config folder, and fill it in. In a checkout you can instead copy `.env.example` to `.env`.
+
+### Settings
+
+The settings file is the first one found of:
+
+1. `--config <file>`
+2. `MESHMCP_CONFIG` (environment variable)
+3. `.env` in the working directory
+4. `config.env` in the per-user config folder: `%APPDATA%\meshcentral-mcp` on Windows, `~/Library/Application Support/meshcentral-mcp` on macOS, `$XDG_CONFIG_HOME/meshcentral-mcp` (default `~/.config/meshcentral-mcp`) on Linux
+
+Settings can also come straight from the environment (for example an MCP client's `env` block); those win over the file. Data files (audit log, HTTP token, `mcp-tls/`) live next to the settings file that was loaded, or in the per-user folder if none was.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MESH_SERVER_URL` | | MeshCentral server, e.g. `https://mesh.example.com` |
+| `MESH_TOKEN_USER`, `MESH_TOKEN_PASS` | | Login token from My Account |
+| `MESH_INSTANCES` | | Several servers, e.g. `acme,home` (see below) |
+| `MESH_<NAME>_SERVER_URL`, `MESH_<NAME>_TOKEN_USER`, `MESH_<NAME>_TOKEN_PASS` | | Settings for each instance |
+| `MESH_AUDIT_LOG` | `audit.jsonl` | Audit log path |
+| `MESH_MAX_TERMINALS` | `10` | Open terminal sessions allowed at once (`0` = unlimited) |
+| `MESH_DESKTOP_IDLE_SECS` | `120` | Close an unused remote-desktop connection after this long |
+| `MESH_UPDATE_CHECK` | on | `0` turns off the startup check for a newer release |
+| `MESH_UPDATE_REPO` | `DocterDum/MeshCentralMCP` | GitHub repository updates come from |
+| `MCP_TRANSPORT` | `stdio` | `stdio`, `http` or `https` |
+| `MCP_LISTEN` | `0.0.0.0:8808` | HTTP/HTTPS listen address |
+| `MCP_TLS_CERT`, `MCP_TLS_KEY` | | HTTPS certificate and private key (PEM) |
+| `MCP_TLS_NAMES` | | Extra host names for the self-signed certificate |
+| `MCP_HTTP_TOKEN_FILE` | `mcp-http-token.txt` | Where the HTTP bearer token is stored |
+
+`.env.example` has the same list with comments.
+
+### Several MeshCentral servers
+
+Set `MESH_INSTANCES` to a list of names and give each its own URL and token; the name is upper-cased, with anything other than letters and digits turned into `_`:
+
+```
+MESH_INSTANCES=acme,home
+MESH_ACME_SERVER_URL=https://mesh.acme.example
+MESH_ACME_TOKEN_USER=~t:...
+MESH_ACME_TOKEN_PASS=...
+MESH_HOME_SERVER_URL=https://mesh.home.example
+MESH_HOME_TOKEN_USER=~t:...
+MESH_HOME_TOKEN_PASS=...
+```
+
+Listings then show an `instance` column and accept an `instance` filter. Devices are still addressed by id alone: the server remembers which instance each id came from. To force one, prefix the id: `acme:node//...`. Command ids from `mesh_run_command` carry the instance too (e.g. `acme:run2`). If one server is down, the others still answer.
 
 ## Connecting a client
 
 Stdio mode (the default) means the client starts the server itself as a local process. HTTP/HTTPS mode means you run the server and the client connects to its URL.
 
-The server reads `.env` from its **working directory**, so a client that launches it from elsewhere won't find your settings. Either start it from the repo folder, or set the variables in the client's `env` block instead (examples below).
+A client that starts the server from another folder won't see a `.env` in the repo. Use `meshcentral-mcp init` (the per-user file is found from anywhere), pass `--config`, or set the variables in the client's `env` block (examples below).
 
 ### Claude Desktop, stdio
 
@@ -67,15 +133,20 @@ If the file isn't where you expect, use the **Edit Config** button, which opens 
 {
   "mcpServers": {
     "meshcentral": {
-      "command": "C:\\path\\to\\MeshCentralMCP\\target\\release\\meshcentral-mcp.exe",
+      "command": "C:\\path\\to\\meshcentral-mcp.exe"
+    }
+  }
+}
+```
+
+That uses the per-user settings file. To pass settings directly instead, add an `env` block:
+
+```json
       "env": {
         "MESH_SERVER_URL": "https://mesh.example.com",
         "MESH_TOKEN_USER": "~t:xxxxxxxxxxxxxxxx",
         "MESH_TOKEN_PASS": "xxxxxxxxxxxxxxxxxxxx"
       }
-    }
-  }
-}
 ```
 
 Use absolute paths and double backslashes on Windows. Fully quit and restart Claude Desktop after editing. MCP logs are in `%APPDATA%\Claude\logs` (`mcp.log` and `mcp-server-meshcentral.log`).
@@ -83,10 +154,10 @@ Use absolute paths and double backslashes on Windows. Fully quit and restart Cla
 ### Claude Code, stdio
 
 ```
-claude mcp add meshcentral --scope user -- C:\path\to\MeshCentralMCP\target\release\meshcentral-mcp.exe
+claude mcp add meshcentral --scope user -- C:\path\to\meshcentral-mcp.exe
 ```
 
-`--scope user` makes it available in every project and stores it in `~/.claude.json`. Omit it for the current project only, or use `--scope project` to write a shared `.mcp.json`. Add `--env MESH_SERVER_URL=... --env MESH_TOKEN_USER=... --env MESH_TOKEN_PASS=...` if the server won't be started from the repo folder.
+`--scope user` makes it available in every project and stores it in `~/.claude.json`. Omit it for the current project only, or use `--scope project` to write a shared `.mcp.json`. Add `--env MESH_SERVER_URL=... --env MESH_TOKEN_USER=... --env MESH_TOKEN_PASS=...` to pass settings directly.
 
 ### Claude Code, HTTP or HTTPS
 
@@ -96,7 +167,7 @@ Start the server in HTTP or HTTPS mode first (see below), then:
 claude mcp add meshcentral --scope user --transport http https://your-host:8808/mcp --header "Authorization: Bearer meshmcp_..."
 ```
 
-Use your server's address and the token from `mcp-http-token.txt`. For plain HTTP use an `http://` URL. The same entry in a `.mcp.json` or `~/.claude.json` looks like:
+Use your server's address and the bearer token it prints at startup. For plain HTTP use an `http://` URL. The same entry in a `.mcp.json` or `~/.claude.json` looks like:
 
 ```json
 {
@@ -116,9 +187,9 @@ With a self-signed certificate the client has to be told to trust it, otherwise 
 
 Not verified. Their remote connectors are expected to use OAuth rather than a static bearer token, in which case they can't connect until OAuth 2.1 is implemented (see the to-do).
 
-### Streamable HTTP and HTTPS
+## HTTP and HTTPS
 
-Configure it in `.env` (see `.env.example`):
+Configure it in the settings file:
 
 ```
 MCP_TRANSPORT=https              # stdio (default), http or https
@@ -127,26 +198,45 @@ MCP_TLS_CERT=/path/fullchain.pem # https only
 MCP_TLS_KEY=/path/privkey.pem
 ```
 
-Then run `meshcentral-mcp`. Command-line flags override `.env`: `--http [addr]`, `--https [addr]`, `--tls-cert`, `--tls-key`. The address is optional and defaults to `0.0.0.0:8808`, so the server accepts remote connections unless you bind to `127.0.0.1`.
+Then run `meshcentral-mcp`. Command-line flags override the settings: `--http [addr]`, `--https [addr]`, `--tls-cert`, `--tls-key`. The address is optional and defaults to `0.0.0.0:8808`, so the server accepts remote connections unless you bind to `127.0.0.1`.
 
-It serves `/mcp`. Clients must send `Authorization: Bearer <token>`.
+It serves Streamable HTTP on `/mcp`. Clients must send `Authorization: Bearer <token>`. At startup the server prints its version, the settings file it loaded, the URL, and the bearer token (on stderr).
 
-- **Token:** generated by the server on first start (256 random bits, prefixed `meshmcp_`) and stored in `mcp-http-token.txt` (`MCP_HTTP_TOKEN_FILE` to move it). `--new-token` replaces it.
-- **HTTPS:** TLS needs the certificate (public, sent to clients) and its private key; the key alone can't produce the certificate. Without either, a self-signed certificate is created in `mcp-tls/` (add host names with `MCP_TLS_NAMES`); clients must trust it.
+- **Token:** generated on first start (256 random bits, prefixed `meshmcp_`) and stored in `mcp-http-token.txt` (`MCP_HTTP_TOKEN_FILE` to move it). `--new-token` replaces it.
+- **HTTPS:** TLS needs the certificate (public, sent to clients) and its private key. Without them, a self-signed certificate is created in `mcp-tls/` (add host names with `MCP_TLS_NAMES`); clients must trust it.
 - **Plain HTTP** on a non-loopback address works but prints a warning, since the token crosses the network unencrypted.
-- The HTTP modes share one MeshCentral login for all callers.
+- All callers share the configured MeshCentral logins.
 
-A static bearer token is a stopgap, not real authentication; see the to-do below.
+A static bearer token is a stopgap, not real authentication; see the to-do.
+
+## Updating
+
+```
+meshcentral-mcp update             # install the latest release
+meshcentral-mcp update --check     # only report whether one is available
+meshcentral-mcp update --rollback  # go back to the version before the last update
+```
+
+The server also checks for a newer release at startup and, if there is one, says so on stderr (never stdout, which carries MCP in stdio mode). `MESH_UPDATE_CHECK=0` turns that off.
+
+Updates are signed. Each release has a `SHA256SUMS` file and `SHA256SUMS.sig`, an Ed25519 signature of it made with a key that exists only as a repository secret; the matching public key is built into the binary. `update` installs a release only if the signature verifies and the downloaded binary matches its checksum, so a tampered download or an edited release page can't install anything. The previous binary is kept next to the new one as `.old` for `--rollback`. Restart the server and your MCP clients afterwards.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and commit.
+2. Once per repository: add the secret `RELEASE_SIGNING_KEY` (Settings → Secrets and variables → Actions) containing the PEM private key whose public half is `PUBLIC_KEY_HEX` in `src/update.rs`. Keep the key file out of git.
+3. Push a tag matching the version: `git tag v0.2.0 && git push origin v0.2.0`.
+
+`.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, builds Windows x64, Linux x64 and arm64, and macOS x64 and arm64, writes and signs `SHA256SUMS`, and publishes the GitHub release. It refuses to publish if the signing key is missing.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes to `master` and on pull requests: build and `cargo test --locked` on Linux and Windows, plus `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. Windows builds link the C runtime statically (`.cargo/config.toml`), so the binary runs without the Visual C++ redistributable.
 
 ## To-do
 
 - **OAuth 2.1 for the HTTP transport.** The MCP specification expects OAuth 2.1 (authorization code with PKCE, protected-resource and authorization-server metadata, dynamic client registration) for remote servers, and it is what remote connectors in Claude clients use. Planned: replace the static bearer token with it, ideally passing sign-in through to MeshCentral so each caller acts as their own MeshCentral user instead of sharing one login.
-- **Test the other shells.** PowerShell (`mesh_run_command` and the terminal tools) and `cmd` (terminal) are verified live on Windows. `sh` and macOS/Linux devices still need testing.
-- File transfer and remote-desktop screenshots.
-
-## Status
-
-Working and tested against a live MeshCentral server: login, device listing, command execution with output, collecting the output of commands that outlive the wait, and the stdio, HTTP and HTTPS transports.
+- **Test the other shells.** PowerShell (`mesh_run_command` and `mesh_terminal`) and `cmd` (terminal) are verified live on Windows. `sh` and macOS/Linux devices still need testing.
 
 ## License
 

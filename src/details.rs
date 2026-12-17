@@ -8,15 +8,52 @@ use serde_json::Value;
 use std::fmt::Write;
 
 const AGENTS: &[&str] = &[
-    "Unknown", "Windows 32bit console", "Windows 64bit console", "Windows 32bit service", "Windows 64bit service",
-    "Linux 32bit", "Linux 64bit", "MIPS", "XENx86", "Android", "Linux ARM", "macOS x86-32bit", "Android x86",
-    "PogoPlug ARM", "Android", "Linux Poky x86-32bit", "macOS x86-64bit", "ChromeOS", "Linux Poky x86-64bit",
-    "Linux NoKVM x86-32bit", "Linux NoKVM x86-64bit", "Windows MinCore console", "Windows MinCore service", "NodeJS",
-    "ARM-Linaro", "ARMv6l / ARMv7l", "ARMv8 64bit", "ARMv6l / ARMv7l / NoKVM", "MIPS24KC (OpenWRT)", "Apple Silicon",
-    "FreeBSD x86-64", "Unknown", "Linux ARM 64 bit", "Alpine Linux x86 64 Bit (MUSL)", "Assistant (Windows)",
-    "Armada370 - ARM32/HF (libc/2.26)", "OpenWRT x86-64", "OpenBSD x86-64", "Unknown", "Unknown",
-    "MIPSEL24KC (OpenWRT)", "ARMADA/CORTEX-A53/MUSL (OpenWRT)", "Windows ARM 64bit console",
-    "Windows ARM 64bit service", "ARMVIRT32 (OpenWRT)", "RISC-V x86-64",
+    "Unknown",
+    "Windows 32bit console",
+    "Windows 64bit console",
+    "Windows 32bit service",
+    "Windows 64bit service",
+    "Linux 32bit",
+    "Linux 64bit",
+    "MIPS",
+    "XENx86",
+    "Android",
+    "Linux ARM",
+    "macOS x86-32bit",
+    "Android x86",
+    "PogoPlug ARM",
+    "Android",
+    "Linux Poky x86-32bit",
+    "macOS x86-64bit",
+    "ChromeOS",
+    "Linux Poky x86-64bit",
+    "Linux NoKVM x86-32bit",
+    "Linux NoKVM x86-64bit",
+    "Windows MinCore console",
+    "Windows MinCore service",
+    "NodeJS",
+    "ARM-Linaro",
+    "ARMv6l / ARMv7l",
+    "ARMv8 64bit",
+    "ARMv6l / ARMv7l / NoKVM",
+    "MIPS24KC (OpenWRT)",
+    "Apple Silicon",
+    "FreeBSD x86-64",
+    "Unknown",
+    "Linux ARM 64 bit",
+    "Alpine Linux x86 64 Bit (MUSL)",
+    "Assistant (Windows)",
+    "Armada370 - ARM32/HF (libc/2.26)",
+    "OpenWRT x86-64",
+    "OpenBSD x86-64",
+    "Unknown",
+    "Unknown",
+    "MIPSEL24KC (OpenWRT)",
+    "ARMADA/CORTEX-A53/MUSL (OpenWRT)",
+    "Windows ARM 64bit console",
+    "Windows ARM 64bit service",
+    "ARMVIRT32 (OpenWRT)",
+    "RISC-V x86-64",
 ];
 
 /// A string or number as text; anything else (null, objects, empty strings) as `None`.
@@ -53,7 +90,12 @@ fn fmt_utc(ms: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 fn when(v: &Value) -> Option<String> {
@@ -64,7 +106,9 @@ fn when(v: &Value) -> Option<String> {
 }
 
 fn mib(bytes: &Value) -> Option<String> {
-    let n = bytes.as_f64().or_else(|| bytes.as_str().and_then(|s| s.parse().ok()))?;
+    let n = bytes
+        .as_f64()
+        .or_else(|| bytes.as_str().and_then(|s| s.parse().ok()))?;
     Some(format!("{} MB", (n / 1024.0 / 1024.0).round() as i64))
 }
 
@@ -83,7 +127,12 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
             row(&mut out, "IP address", text(&n["ip"]));
             row(&mut out, "Description", text(&n["desc"]));
             if let Some(t) = n["tags"].as_array() {
-                row(&mut out, "Tags", Some(t.iter().filter_map(text).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()));
+                row(
+                    &mut out,
+                    "Tags",
+                    Some(t.iter().filter_map(text).collect::<Vec<_>>().join(", "))
+                        .filter(|s| !s.is_empty()),
+                );
             }
             if let Some(av) = n["av"].as_array() {
                 for a in av {
@@ -93,14 +142,31 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
                             Some(false) => format!(", {no}"),
                             None => String::new(),
                         };
-                        row(&mut out, "Antivirus", Some(format!("{p}{}{}", flag("updated", "updated", "not updated"), flag("enabled", "enabled", "disabled"))));
+                        row(
+                            &mut out,
+                            "Antivirus",
+                            Some(format!(
+                                "{p}{}{}",
+                                flag("updated", "updated", "not updated"),
+                                flag("enabled", "enabled", "disabled")
+                            )),
+                        );
                     }
                 }
             }
             if let Some(pr) = n["pr"].as_array() {
-                row(&mut out, "Pending reboot", Some(pr.iter().filter_map(text).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()));
+                row(
+                    &mut out,
+                    "Pending reboot",
+                    Some(pr.iter().filter_map(text).collect::<Vec<_>>().join(", "))
+                        .filter(|s| !s.is_empty()),
+                );
             }
-            for (label, key) in [("Windows Defender", "defender"), ("Windows Security Center", "wsc"), ("Linux Security Center", "lsc")] {
+            for (label, key) in [
+                ("Windows Defender", "defender"),
+                ("Windows Security Center", "wsc"),
+                ("Linux Security Center", "lsc"),
+            ] {
                 if n[key].is_object() {
                     row(&mut out, label, Some(n[key].to_string()));
                 }
@@ -109,17 +175,34 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
         None => {
             if let Some(f) = fallback {
                 row(&mut out, "Name", Some(f.name.clone()));
-                row(&mut out, "Operating system", Some(f.os.clone()).filter(|s| !s.is_empty()));
+                row(
+                    &mut out,
+                    "Operating system",
+                    Some(f.os.clone()).filter(|s| !s.is_empty()),
+                );
             }
         }
     }
 
     head(&mut out, "Operating system");
     let hw = sys.map(|s| &s["hardware"]).filter(|h| h.is_object());
-    row(&mut out, "Version", node.and_then(|n| text(&n["osdesc"])).or_else(|| fallback.map(|f| f.os.clone()).filter(|s| !s.is_empty())));
+    row(
+        &mut out,
+        "Version",
+        node.and_then(|n| text(&n["osdesc"]))
+            .or_else(|| fallback.map(|f| f.os.clone()).filter(|s| !s.is_empty())),
+    );
     if let Some(hw) = hw {
-        row(&mut out, "Architecture", text(&hw["windows"]["osinfo"]["OSArchitecture"]).or_else(|| text(&hw["linux"]["arch"])));
-        row(&mut out, "Kernel release", text(&hw["linux"]["kernel_release"]));
+        row(
+            &mut out,
+            "Architecture",
+            text(&hw["windows"]["osinfo"]["OSArchitecture"]).or_else(|| text(&hw["linux"]["arch"])),
+        );
+        row(
+            &mut out,
+            "Kernel release",
+            text(&hw["linux"]["kernel_release"]),
+        );
         row(&mut out, "Kernel build", text(&hw["linux"]["kernel_build"]));
     }
 
@@ -127,15 +210,34 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
     if let Some(n) = node {
         if let Some(id) = n["agent"]["id"].as_u64() {
             let name = AGENTS.get(id as usize).copied().unwrap_or("Unknown");
-            let ver = n["agent"]["ver"].as_u64().filter(|v| *v != 0).map(|v| format!(" v{v}")).unwrap_or_default();
+            let ver = n["agent"]["ver"]
+                .as_u64()
+                .filter(|v| *v != 0)
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default();
             row(&mut out, "Agent", Some(format!("{name}{ver}")));
         }
         if let Some(conn) = n["conn"].as_u64() {
-            row(&mut out, "Status", Some(if conn & 1 != 0 { "Connected now" } else { "Offline" }.to_string()));
+            row(
+                &mut out,
+                "Status",
+                Some(
+                    if conn & 1 != 0 {
+                        "Connected now"
+                    } else {
+                        "Offline"
+                    }
+                    .to_string(),
+                ),
+            );
         }
         row(&mut out, "Tag", text(&n["agent"]["tag"]));
     } else if let Some(f) = fallback {
-        row(&mut out, "Status", Some(if f.online { "Connected now" } else { "Offline" }.to_string()));
+        row(
+            &mut out,
+            "Status",
+            Some(if f.online { "Connected now" } else { "Offline" }.to_string()),
+        );
     }
 
     // Networking: the newer per-adapter format, else the older one.
@@ -143,19 +245,33 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
         head(&mut out, "Networking");
         if let Some(adapters) = net["netif2"].as_object() {
             for (name, layers) in adapters {
-                let Some(layers) = layers.as_array().filter(|l| !l.is_empty()) else { continue };
+                let Some(layers) = layers.as_array().filter(|l| !l.is_empty()) else {
+                    continue;
+                };
                 let mac = text(&layers[0]["mac"]);
                 if mac.as_deref().is_some_and(|m| m.starts_with("00:00:00:00")) {
                     continue;
                 }
-                let _ = writeln!(out, "  {name}{}", text(&layers[0]["fqdn"]).map(|f| format!(", {f}")).unwrap_or_default());
-                row(&mut out, "  MAC", mac.map(|m| match text(&layers[0]["gatewaymac"]) {
-                    Some(g) => format!("{m}, gateway MAC {g}"),
-                    None => m,
-                }));
+                let _ = writeln!(
+                    out,
+                    "  {name}{}",
+                    text(&layers[0]["fqdn"])
+                        .map(|f| format!(", {f}"))
+                        .unwrap_or_default()
+                );
+                row(
+                    &mut out,
+                    "  MAC",
+                    mac.map(|m| match text(&layers[0]["gatewaymac"]) {
+                        Some(g) => format!("{m}, gateway MAC {g}"),
+                        None => m,
+                    }),
+                );
                 for l in layers {
-                    let (Some(fam), Some(addr)) = (text(&l["family"]), text(&l["address"])) else { continue };
-                    let mut s = format!("{addr}");
+                    let (Some(fam), Some(addr)) = (text(&l["family"]), text(&l["address"])) else {
+                        continue;
+                    };
+                    let mut s = addr;
                     if let Some(m) = text(&l["netmask"]) {
                         s.push_str(&format!(", mask {m}"));
                     }
@@ -169,7 +285,11 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
             for a in adapters {
                 let _ = writeln!(out, "  {}", text(&a["name"]).unwrap_or_default());
                 row(&mut out, "  MAC", text(&a["mac"]));
-                row(&mut out, "  IPv4", text(&a["v4addr"]).filter(|v| v != "0.0.0.0"));
+                row(
+                    &mut out,
+                    "  IPv4",
+                    text(&a["v4addr"]).filter(|v| v != "0.0.0.0"),
+                );
                 row(&mut out, "  Mask", text(&a["v4mask"]));
                 row(&mut out, "  Gateway", text(&a["v4gateway"]));
             }
@@ -219,13 +339,18 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
             let mut mem: Vec<&Value> = mem.iter().collect();
             mem.sort_by_key(|m| text(&m["BankLabel"]).unwrap_or_default());
             for m in mem {
-                let slot = text(&m["BankLabel"]).or_else(|| text(&m["DeviceLocator"])).unwrap_or_else(|| "Unknown".into());
+                let slot = text(&m["BankLabel"])
+                    .or_else(|| text(&m["DeviceLocator"]))
+                    .unwrap_or_else(|| "Unknown".into());
                 let mut s = mib(&m["Capacity"]).unwrap_or_default();
                 if let Some(sp) = text(&m["Speed"]) {
                     s.push_str(&format!(", {sp} MHz"));
                 }
                 if let Some(p) = text(&m["PartNumber"]) {
-                    let maker = text(&m["Manufacturer"]).filter(|x| x != "Undefined").map(|x| format!("{x} ")).unwrap_or_default();
+                    let maker = text(&m["Manufacturer"])
+                        .filter(|x| x != "Undefined")
+                        .map(|x| format!("{x} "))
+                        .unwrap_or_default();
                     s.push_str(&format!(" ({maker}{p})"));
                 }
                 row(&mut out, &slot, Some(s));
@@ -237,9 +362,16 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
             let mut disks: Vec<&Value> = disks.iter().collect();
             disks.sort_by_key(|d| text(&d["Caption"]).unwrap_or_default());
             for d in disks {
-                let name = text(&d["Caption"]).or_else(|| text(&d["Model"])).unwrap_or_else(|| "Unknown".into());
-                let size = mib(&d["Size"]).or_else(|| text(&d["Size"])).unwrap_or_default();
-                let model = text(&d["Model"]).filter(|m| Some(m) != text(&d["Caption"]).as_ref()).map(|m| format!(", {m}")).unwrap_or_default();
+                let name = text(&d["Caption"])
+                    .or_else(|| text(&d["Model"]))
+                    .unwrap_or_else(|| "Unknown".into());
+                let size = mib(&d["Size"])
+                    .or_else(|| text(&d["Size"]))
+                    .unwrap_or_default();
+                let model = text(&d["Model"])
+                    .filter(|m| Some(m) != text(&d["Caption"]).as_ref())
+                    .map(|m| format!(", {m}"))
+                    .unwrap_or_default();
                 row(&mut out, &name, Some(format!("{size}{model}")));
             }
         }
@@ -248,13 +380,36 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
             head(&mut out, "Volumes");
             for (letter, v) in vols {
                 let Some(v) = v.as_object() else { continue };
-                let code = |k: &str, names: &[&str]| v.get(k).and_then(Value::as_u64).map(|c| names.get(c as usize).copied().unwrap_or("Unknown").to_string());
-                let gb = |k: &str| v.get(k).and_then(Value::as_f64).map(|b| format!("{:.1} GB", b / 1e9));
+                let code = |k: &str, names: &[&str]| {
+                    v.get(k).and_then(Value::as_u64).map(|c| {
+                        names
+                            .get(c as usize)
+                            .copied()
+                            .unwrap_or("Unknown")
+                            .to_string()
+                    })
+                };
+                let gb = |k: &str| {
+                    v.get(k)
+                        .and_then(Value::as_f64)
+                        .map(|b| format!("{:.1} GB", b / 1e9))
+                };
                 let mut fields = Vec::new();
                 if let Some(n) = v.get("name").and_then(text) {
                     fields.push(n);
                 }
-                fields.extend(code("dType", &["Unknown", "No root directory", "Removable disk", "Local disk", "Network drive", "Compact disc", "RAM disk"]));
+                fields.extend(code(
+                    "dType",
+                    &[
+                        "Unknown",
+                        "No root directory",
+                        "Removable disk",
+                        "Local disk",
+                        "Network drive",
+                        "Compact disc",
+                        "RAM disk",
+                    ],
+                ));
                 fields.extend(v.get("type").and_then(text));
                 if let Some(size) = gb("size") {
                     fields.push(format!("{size} total"));
@@ -262,13 +417,40 @@ pub fn render(sys: Option<&Value>, net: Option<&Value>, fallback: Option<&Node>)
                 if let Some(free) = gb("sizeremaining") {
                     fields.push(format!("{free} free"));
                 }
-                if let Some(s) = code("volumeStatus", &["Fully decrypted", "Fully encrypted", "Encryption in progress", "Decryption in progress", "Encryption paused", "Decryption paused"]) {
+                if let Some(s) = code(
+                    "volumeStatus",
+                    &[
+                        "Fully decrypted",
+                        "Fully encrypted",
+                        "Encryption in progress",
+                        "Decryption in progress",
+                        "Encryption paused",
+                        "Decryption paused",
+                    ],
+                ) {
                     fields.push(format!("BitLocker: {s}"));
                 }
-                if let Some(p) = code("protectionStatus", &["Protection off", "Protection on", "Locked"]) {
+                if let Some(p) = code(
+                    "protectionStatus",
+                    &["Protection off", "Protection on", "Locked"],
+                ) {
                     fields.push(p);
                 }
-                if let Some(m) = code("encryptionMethod", &["", "AES-128 with diffuser", "AES-256 with diffuser", "AES-128", "AES-256", "Hardware encryption", "XTS-AES-128", "XTS-AES-256"]).filter(|m| !m.is_empty()) {
+                if let Some(m) = code(
+                    "encryptionMethod",
+                    &[
+                        "",
+                        "AES-128 with diffuser",
+                        "AES-256 with diffuser",
+                        "AES-128",
+                        "AES-256",
+                        "Hardware encryption",
+                        "XTS-AES-128",
+                        "XTS-AES-256",
+                    ],
+                )
+                .filter(|m| !m.is_empty())
+                {
                     fields.push(m);
                 }
                 row(&mut out, letter, Some(fields.join(", ")));
