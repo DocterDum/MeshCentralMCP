@@ -9,7 +9,8 @@
 //!
 //! Settings: one server is `MESH_SERVER_URL`, `MESH_TOKEN_USER`, `MESH_TOKEN_PASS`.
 //! Several are `MESH_INSTANCES=acme,home` plus `MESH_ACME_SERVER_URL`,
-//! `MESH_ACME_TOKEN_USER`, `MESH_ACME_TOKEN_PASS` and so on.
+//! `MESH_ACME_TOKEN_USER`, `MESH_ACME_TOKEN_PASS` and so on. `MESH_TLS_INSECURE`
+//! (or `MESH_ACME_TLS_INSECURE`) skips certificate verification for that server.
 
 use crate::mesh::{Credentials, Group, Mesh, Node};
 use anyhow::{Context, Result, bail};
@@ -39,6 +40,19 @@ fn var(name: &str) -> Result<String> {
         })
 }
 
+/// An on/off setting: 1/true/yes or 0/false/no (any case); unset or empty is off.
+fn flag(name: &str) -> Result<bool> {
+    parse_flag(name, std::env::var(name).ok().as_deref())
+}
+
+fn parse_flag(name: &str, value: Option<&str>) -> Result<bool> {
+    match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "" | "0" | "false" | "no" => Ok(false),
+        other => bail!("{name} must be 1, true or yes (or 0, false, no), not '{other}'"),
+    }
+}
+
 impl Fleet {
     pub fn from_env() -> Result<Self> {
         let mut instances = Vec::new();
@@ -54,6 +68,7 @@ impl Fleet {
                         user: var("MESH_TOKEN_USER")?,
                         pass: var("MESH_TOKEN_PASS")?,
                     },
+                    flag("MESH_TLS_INSECURE")?,
                 )),
             }),
             Some(list) => {
@@ -80,6 +95,7 @@ impl Fleet {
                                 user: var(&format!("MESH_{key}_TOKEN_USER"))?,
                                 pass: var(&format!("MESH_{key}_TOKEN_PASS"))?,
                             },
+                            flag(&format!("MESH_{key}_TLS_INSECURE"))?,
                         )),
                     });
                 }
@@ -204,6 +220,7 @@ mod tests {
                             user: "u".into(),
                             pass: "p".into(),
                         },
+                        false,
                     )),
                 })
                 .collect(),
@@ -237,6 +254,45 @@ mod tests {
             f.resolve("node//abc").await.unwrap(),
             (1, "node//abc".into())
         );
+    }
+
+    #[test]
+    fn tls_insecure_accepts_yes_words_and_defaults_off() {
+        for v in ["1", "true", "TRUE", "Yes", " yes "] {
+            assert!(parse_flag("X", Some(v)).unwrap(), "{v}");
+        }
+        for v in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("0"),
+            Some("False"),
+            Some("no"),
+        ] {
+            assert!(!parse_flag("X", v).unwrap(), "{v:?}");
+        }
+        let e = parse_flag("MESH_TLS_INSECURE", Some("maybe")).unwrap_err();
+        assert!(e.to_string().contains("MESH_TLS_INSECURE"));
+    }
+
+    #[test]
+    fn tls_insecure_is_read_per_instance() {
+        // SAFETY: only this test touches these variables.
+        unsafe {
+            std::env::set_var("MESH_INSTANCES", "lab-1, prod");
+            for k in ["LAB_1", "PROD"] {
+                std::env::set_var(format!("MESH_{k}_SERVER_URL"), "https://m.example");
+                std::env::set_var(format!("MESH_{k}_TOKEN_USER"), "u");
+                std::env::set_var(format!("MESH_{k}_TOKEN_PASS"), "p");
+            }
+            std::env::set_var("MESH_LAB_1_TLS_INSECURE", "yes");
+        }
+        let f = Fleet::from_env().unwrap();
+        unsafe {
+            std::env::remove_var("MESH_INSTANCES");
+        }
+        assert!(f.instances[0].mesh.insecure());
+        assert!(!f.instances[1].mesh.insecure());
     }
 
     #[test]

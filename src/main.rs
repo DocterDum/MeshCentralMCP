@@ -10,6 +10,7 @@ mod mesh;
 mod server;
 mod terminal;
 mod update;
+mod ws;
 
 use anyhow::{Context, Result};
 use fleet::Fleet;
@@ -155,6 +156,13 @@ async fn main() -> Result<()> {
         },
     });
     let fleet = Arc::new(Fleet::from_env()?);
+    for i in fleet.instances.iter().filter(|i| i.mesh.insecure()) {
+        eprintln!(
+            "meshcentral-mcp: WARNING: TLS certificate verification is OFF for '{}' ({}); anyone able to intercept the connection can impersonate that server",
+            i.name,
+            i.mesh.server()
+        );
+    }
     // Remote-desktop connections are kept open between calls; close idle ones.
     let desktop_idle = match std::env::var("MESH_DESKTOP_IDLE_SECS")
         .ok()

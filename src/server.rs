@@ -1058,7 +1058,7 @@ impl MeshServer {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             let url = mesh.desktop_url(node).await.map_err(internal)?;
-            match Desktop::connect(&url, wait).await {
+            match Desktop::connect(&url, mesh.insecure(), wait).await {
                 Ok(d) => return Ok(d),
                 Err(e) if e.to_string().contains("closed") => last = Some(e),
                 Err(e) => return Err(internal(e)),
@@ -1080,7 +1080,7 @@ impl MeshServer {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             let url = mesh.files_url(node).await.map_err(internal)?;
-            match Files::connect(&url, wait).await {
+            match Files::connect(&url, mesh.insecure(), wait).await {
                 Ok(f) => return Ok(f),
                 Err(e) if e.to_string().contains("closed") => last = Some(e),
                 Err(e) => return Err(internal(e)),

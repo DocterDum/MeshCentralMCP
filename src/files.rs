@@ -8,17 +8,14 @@
 //! that starts with 0 or `{`, so it can't be mistaken for JSON), each answered by
 //! `uploadack`; then `uploaddone`. Each call opens its own tunnel.
 
+use crate::ws::Ws;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Longest the device may stay silent mid-transfer.
 const STALL: Duration = Duration::from_secs(60);
@@ -39,8 +36,8 @@ pub struct Files {
 impl Files {
     /// Connect to the relay and wait for the agent to join (up to `wait`, which
     /// includes any consent prompt on the device).
-    pub async fn connect(url: &str, wait: Duration) -> Result<Self> {
-        let (mut ws, _) = timeout(Duration::from_secs(15), connect_async(url))
+    pub async fn connect(url: &str, insecure: bool, wait: Duration) -> Result<Self> {
+        let (mut ws, _) = timeout(Duration::from_secs(15), crate::ws::connect(url, insecure))
             .await
             .context("file transfer connect timed out")?
             .context("file transfer websocket handshake failed")?;

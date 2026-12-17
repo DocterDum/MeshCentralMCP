@@ -1,4 +1,4 @@
-﻿# MeshCentralMCP
+# MeshCentralMCP
 
 An MCP server that lets an AI assistant (Claude) troubleshoot devices managed by [MeshCentral](https://github.com/Ylianst/MeshCentral). Commands are approved one by one in the MCP client (for example Claude Code's tool prompt).
 
@@ -125,6 +125,7 @@ Settings can also come straight from the environment (for example an MCP client'
 | `MESH_TOKEN_USER`, `MESH_TOKEN_PASS` | | Login token from My Account |
 | `MESH_INSTANCES` | | Several servers, e.g. `acme,home` (see below) |
 | `MESH_<NAME>_SERVER_URL`, `MESH_<NAME>_TOKEN_USER`, `MESH_<NAME>_TOKEN_PASS` | | Settings for each instance |
+| `MESH_TLS_INSECURE`, `MESH_<NAME>_TLS_INSECURE` | off | `1`/`true`/`yes` skips TLS certificate verification for that server (lab servers only, see below) |
 | `MESH_AUDIT_LOG` | `audit.jsonl` | Audit log path |
 | `MESH_MAX_TERMINALS` | `10` | Open terminal sessions allowed at once (`0` = unlimited) |
 | `MESH_DESKTOP_IDLE_SECS` | `120` | Close an unused remote-desktop connection after this long |
@@ -153,6 +154,10 @@ MESH_HOME_TOKEN_PASS=...
 ```
 
 Listings then show an `instance` column and accept an `instance` filter. Devices are still addressed by id alone: the server remembers which instance each id came from. To force one, prefix the id: `acme:node//...`. Command ids from `mesh_run_command` carry the instance too (e.g. `acme:run2`). If one server is down, the others still answer.
+
+### Self-signed MeshCentral servers
+
+By default the MeshCentral server's certificate must be trusted by the system and match its host name. For a lab server with a self-signed certificate (such as the one MeshCentral makes for itself), `MESH_TLS_INSECURE=1` turns certificate verification off for that server; with several servers, set `MESH_<NAME>_TLS_INSECURE=1` on just the ones that need it. It covers every connection to that server: the control channel and the terminal, file and desktop tunnels. The connection is still encrypted, but nothing checks that it goes to the real server, so anyone who can intercept the traffic can impersonate it and receive the login token and everything sent to devices. Use it only for lab or test servers, never across networks you don't trust. A warning is printed on stderr at startup for each server with verification off.
 
 ## Connecting a client
 
@@ -270,7 +275,7 @@ Updates are signed. Each release has a `SHA256SUMS` file and `SHA256SUMS.sig`, a
 
 1. Bump `version` in `Cargo.toml` and commit.
 2. Once per repository: add the secret `RELEASE_SIGNING_KEY` (Settings → Secrets and variables → Actions) containing the PEM private key whose public half is `PUBLIC_KEY_HEX` in `src/update.rs`. Keep the key file out of git.
-3. Push a tag matching the version: `git tag v0.3.0 && git push origin v0.3.0`.
+3. Push a tag matching the version: `git tag v0.3.1 && git push origin v0.3.1`.
 
 `.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, builds Windows x64, Linux x64 and arm64, and macOS x64 and arm64, writes and signs `SHA256SUMS`, and publishes the GitHub release. It refuses to publish if the signing key is missing.
 

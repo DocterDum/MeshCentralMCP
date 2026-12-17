@@ -9,6 +9,7 @@
 //! replies by id, so waiting for a command never holds a lock and a slow
 //! command can't block other requests.
 
+use crate::ws::Ws;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures_util::stream::SplitSink;
@@ -18,18 +19,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::terminal::Terminal;
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone)]
 pub struct Credentials {
@@ -119,13 +116,13 @@ impl Drop for Conn {
 }
 
 impl Conn {
-    async fn open(server: &str, creds: &Credentials) -> Result<Self> {
+    async fn open(server: &str, creds: &Credentials, insecure: bool) -> Result<Self> {
         let url = control_url(server)?;
         let mut req = url.as_str().into_client_request()?;
         let hdr = format!("{},{}", B64.encode(&creds.user), B64.encode(&creds.pass));
         req.headers_mut()
             .insert("x-meshauth", HeaderValue::from_str(&hdr)?);
-        let (ws, _) = timeout(Duration::from_secs(15), connect_async(req))
+        let (ws, _) = timeout(Duration::from_secs(15), crate::ws::connect(req, insecure))
             .await
             .context("connect timed out")?
             .context("websocket handshake failed (bad URL, TLS error, or login rejected)")?;
@@ -443,16 +440,29 @@ impl Conn {
 pub struct Mesh {
     server: String,
     creds: Credentials,
+    /// Skip TLS certificate verification for this server (`MESH_TLS_INSECURE`).
+    insecure: bool,
     conn: Mutex<Option<Arc<Conn>>>,
 }
 
 impl Mesh {
-    pub fn new(server: String, creds: Credentials) -> Self {
+    pub fn new(server: String, creds: Credentials, insecure: bool) -> Self {
         Self {
             server,
             creds,
+            insecure,
             conn: Mutex::new(None),
         }
+    }
+
+    /// Whether connections to this server skip certificate verification; relay
+    /// tunnels opened from its URLs must pass this to their `connect`.
+    pub fn insecure(&self) -> bool {
+        self.insecure
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
     }
 
     /// The live connection, reconnecting if the last one died. The lock is held
@@ -462,7 +472,7 @@ impl Mesh {
         if let Some(c) = guard.as_ref().filter(|c| !c.is_dead()) {
             return Ok(c.clone());
         }
-        let c = Arc::new(Conn::open(&self.server, &self.creds).await?);
+        let c = Arc::new(Conn::open(&self.server, &self.creds, self.insecure).await?);
         *guard = Some(c.clone());
         Ok(c)
     }
@@ -484,7 +494,7 @@ impl Mesh {
             .await?
             .tunnel_url(&self.server, node, protocol)
             .await?;
-        Terminal::connect(&url, protocol, cols, rows).await
+        Terminal::connect(&url, self.insecure, protocol, cols, rows).await
     }
 
     pub async fn run(

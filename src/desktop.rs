@@ -17,15 +17,12 @@
 //! stream runs only while a screenshot is being taken: while it runs, the agent
 //! applies input only between frames (measured at about 3 characters a second).
 
+use crate::ws::Ws;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Frame {
     cmd: u16,
@@ -246,8 +243,8 @@ impl Desktop {
     /// Connect to the relay, wait for the agent to join (up to `wait`, which
     /// includes any consent prompt on the device), the screen size and the
     /// monitor list.
-    pub async fn connect(url: &str, wait: Duration) -> Result<Self> {
-        let (mut ws, _) = timeout(Duration::from_secs(15), connect_async(url))
+    pub async fn connect(url: &str, insecure: bool, wait: Duration) -> Result<Self> {
+        let (mut ws, _) = timeout(Duration::from_secs(15), crate::ws::connect(url, insecure))
             .await
             .context("remote desktop connect timed out")?
             .context("remote desktop websocket handshake failed")?;

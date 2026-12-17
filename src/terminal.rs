@@ -8,6 +8,7 @@
 //! the agent's single `runcommands` slot, so a stuck job there can't block it,
 //! and a runaway process can be stopped with Ctrl-C.
 
+use crate::ws::Ws;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -16,15 +17,11 @@ use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use vt100::capture::{BasicFormattedCaptureState, RowContents, basic_formatted_to_plain};
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Lines of scrolled-off output kept per session (older lines are dropped).
 const MAX_HISTORY: usize = 20_000;
@@ -153,9 +150,15 @@ pub struct Chunk {
 
 impl Terminal {
     /// Connect to the relay and wait for the agent to join and start the shell.
-    pub async fn connect(url: &str, protocol: u8, cols: u32, rows: u32) -> Result<Self> {
+    pub async fn connect(
+        url: &str,
+        insecure: bool,
+        protocol: u8,
+        cols: u32,
+        rows: u32,
+    ) -> Result<Self> {
         let (cols, rows) = (cols.clamp(20, 500) as u16, rows.clamp(5, 500) as u16);
-        let (ws, _) = timeout(Duration::from_secs(15), connect_async(url))
+        let (ws, _) = timeout(Duration::from_secs(15), crate::ws::connect(url, insecure))
             .await
             .context("terminal connect timed out")?
             .context("terminal websocket handshake failed")?;
