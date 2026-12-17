@@ -62,8 +62,50 @@ Coordinates are screen pixels of the monitor shown. `display` picks it on multi-
 ## Setup
 
 1. In MeshCentral, create a login token (My Account).
-2. Get the binary: download it from [Releases](https://github.com/DocterDum/MeshCentralMCP/releases), or build it with `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
-3. Run `meshcentral-mcp init` to create a settings file in the per-user config folder, and fill it in. In a checkout you can instead copy `.env.example` to `.env`.
+2. Install it (below), or download the binary from [Releases](https://github.com/DocterDum/MeshCentralMCP/releases), or build it with `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
+3. Fill in the settings file that `install` (or `meshcentral-mcp init`) created in the per-user config folder. In a checkout you can instead copy `.env.example` to `.env`.
+
+### Install
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/DocterDum/MeshCentralMCP/master/install.ps1 | iex
+# with options:
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/DocterDum/MeshCentralMCP/master/install.ps1))) --add-to-claude
+```
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DocterDum/MeshCentralMCP/master/install.sh | sh
+# with options:
+curl -fsSL https://raw.githubusercontent.com/DocterDum/MeshCentralMCP/master/install.sh | sh -s -- --add-to-claude
+```
+
+The scripts download the latest release binary for the platform and `SHA256SUMS`, check the binary's SHA-256, run `meshcentral-mcp install` with the options given, and delete the download. (They check the checksum only; `meshcentral-mcp update` additionally verifies the release signature.) You can also run `meshcentral-mcp install` from any downloaded or built binary:
+
+```
+meshcentral-mcp install [--system] [--http [addrs] | --https [addrs]] [--tls-cert F --tls-key F]
+                        [--tls-names a,b] [--add-to-claude | --no-claude] [--dry-run]
+```
+
+- Copies the program to `%LOCALAPPDATA%\Programs\meshcentral-mcp` (Windows) or `~/.local/share/meshcentral-mcp` (Linux/macOS). With `--system`, for all users: `%ProgramFiles%\meshcentral-mcp` or `/opt/meshcentral-mcp`; run it as administrator / with sudo.
+- Creates the settings file if there is none: the per-user `config.env` (see Settings), or with `--system` the machine-wide `%ProgramData%\meshcentral-mcp\config.env` or `/etc/meshcentral-mcp/config.env`, readable only by administrators/root.
+- `--http` / `--https` also start the server at startup in that mode. Addresses given are written to `MCP_LISTEN`, `--tls-cert`/`--tls-key` to `MCP_TLS_CERT`/`MCP_TLS_KEY`, `--tls-names` to `MCP_TLS_NAMES`; the startup entry runs `meshcentral-mcp --http|--https --config <settings file>`:
+  - Windows: a scheduled task. Per user, `meshcentral-mcp-<user>`, at logon of that user (it runs in the user's session, with a console window); with `--system`, `meshcentral-mcp`, at boot as SYSTEM.
+  - Linux: a systemd unit, `~/.config/systemd/user/meshcentral-mcp.service` (runs while you are logged in; `loginctl enable-linger` starts it at boot) or with `--system` `/etc/systemd/system/meshcentral-mcp.service` (as root). Logs: `journalctl [--user] -u meshcentral-mcp`.
+  - macOS: a launchd job, `~/Library/LaunchAgents/io.github.docterdum.meshcentral-mcp.plist` or with `--system` in `/Library/LaunchDaemons`. Log: `server.log` next to the settings.
+  - `--dry-run` prints the task/unit and the commands instead of registering them (everything else is done).
+- Offers to add a stdio entry, `"meshcentral": {"command": "<installed program>"}`, to the Claude Desktop config (every location in the table under Connecting a client) and Claude Code's `~/.claude.json`. `--add-to-claude` / `--no-claude` answer without asking. Only existing files are edited, a `.bak` copy is written first, and an existing `meshcentral` entry is left alone. With `--http`/`--https` nothing is added; it prints the URL and where the bearer token is kept instead (see Connecting a client).
+
+Installing again updates the copy in place (the previous one is kept as `.old`).
+
+```
+meshcentral-mcp uninstall [--system] [--purge] [--dry-run]
+```
+
+Removes the startup task/unit, the program folder and any top-level `meshcentral` entry in the Claude configs above (backing them up to `.bak` first). Settings and data (token, certificates, audit log) are kept unless `--purge`, which deletes the settings folder too. On Windows, when run from the installed copy, the folder is removed a few seconds after the command ends.
 
 ### Settings
 
@@ -73,6 +115,7 @@ The settings file is the first one found of:
 2. `MESHMCP_CONFIG` (environment variable)
 3. `.env` in the working directory
 4. `config.env` in the per-user config folder: `%APPDATA%\meshcentral-mcp` on Windows, `~/Library/Application Support/meshcentral-mcp` on macOS, `$XDG_CONFIG_HOME/meshcentral-mcp` (default `~/.config/meshcentral-mcp`) on Linux
+5. `config.env` in the machine-wide folder (`install --system`): `%ProgramData%\meshcentral-mcp` on Windows, `/etc/meshcentral-mcp` on Linux and macOS
 
 Settings can also come straight from the environment (for example an MCP client's `env` block); those win over the file. Data files (audit log, HTTP token, `mcp-tls/`) live next to the settings file that was loaded, or in the per-user folder if none was.
 
@@ -88,9 +131,9 @@ Settings can also come straight from the environment (for example an MCP client'
 | `MESH_UPDATE_CHECK` | on | `0` turns off the startup check for a newer release |
 | `MESH_UPDATE_REPO` | `DocterDum/MeshCentralMCP` | GitHub repository updates come from |
 | `MCP_TRANSPORT` | `stdio` | `stdio`, `http` or `https` |
-| `MCP_LISTEN` | `0.0.0.0:8808` | HTTP/HTTPS listen address |
+| `MCP_LISTEN` | all IPv4 and IPv6, port 8808 | HTTP/HTTPS listen addresses, comma separated |
 | `MCP_TLS_CERT`, `MCP_TLS_KEY` | | HTTPS certificate and private key (PEM) |
-| `MCP_TLS_NAMES` | | Extra host names for the self-signed certificate |
+| `MCP_TLS_NAMES` | | Extra host names/IPs for the self-signed certificate (comma separated) |
 | `MCP_HTTP_TOKEN_FILE` | `mcp-http-token.txt` | Where the HTTP bearer token is stored |
 
 `.env.example` has the same list with comments.
@@ -115,7 +158,7 @@ Listings then show an `instance` column and accept an `instance` filter. Devices
 
 Stdio mode (the default) means the client starts the server itself as a local process. HTTP/HTTPS mode means you run the server and the client connects to its URL.
 
-A client that starts the server from another folder won't see a `.env` in the repo. Use `meshcentral-mcp init` (the per-user file is found from anywhere), pass `--config`, or set the variables in the client's `env` block (examples below).
+`meshcentral-mcp install --add-to-claude` adds the stdio entries below for you. A client that starts the server from another folder won't see a `.env` in the repo. Use `meshcentral-mcp init` (the per-user file is found from anywhere), pass `--config`, or set the variables in the client's `env` block (examples below).
 
 ### Claude Desktop, stdio
 
@@ -193,18 +236,20 @@ Configure it in the settings file:
 
 ```
 MCP_TRANSPORT=https              # stdio (default), http or https
-MCP_LISTEN=0.0.0.0:8808          # default; all interfaces. Use 127.0.0.1:8808 for local only
+MCP_LISTEN=127.0.0.1,[::1]       # optional; default is all interfaces, IPv4 and IPv6, port 8808
 MCP_TLS_CERT=/path/fullchain.pem # https only
 MCP_TLS_KEY=/path/privkey.pem
 ```
 
-Then run `meshcentral-mcp`. Command-line flags override the settings: `--http [addr]`, `--https [addr]`, `--tls-cert`, `--tls-key`. The address is optional and defaults to `0.0.0.0:8808`, so the server accepts remote connections unless you bind to `127.0.0.1`.
+Then run `meshcentral-mcp`. Command-line flags override the settings: `--http [addrs]`, `--https [addrs]`, `--tls-cert`, `--tls-key`.
+
+**Listen addresses** (`MCP_LISTEN`, or after `--http`/`--https`) are a comma-separated list, and the flag can be repeated (`--https 10.0.0.5 --https [::1]:9000`). Each entry is an IPv4 or IPv6 address with an optional port (default 8808): `0.0.0.0`, `10.0.0.5:9000`, `::`, `[::]`, `[::1]:9000`. IPv4-only, IPv6-only and mixed lists all work. With no address the server listens on all interfaces, IPv4 and IPv6 (`0.0.0.0:8808` and `[::]:8808`, the IPv6 socket set to IPv6-only, so it behaves the same on Windows, Linux and macOS), so it accepts remote connections unless you give loopback addresses (`127.0.0.1,[::1]`).
 
 It serves Streamable HTTP on `/mcp`. Clients must send `Authorization: Bearer <token>`. At startup the server prints its version, the settings file it loaded, the URL, and the bearer token (on stderr).
 
 - **Token:** generated on first start (256 random bits, prefixed `meshmcp_`) and stored in `mcp-http-token.txt` (`MCP_HTTP_TOKEN_FILE` to move it). `--new-token` replaces it.
-- **HTTPS:** TLS needs the certificate (public, sent to clients) and its private key. Without them, a self-signed certificate is created in `mcp-tls/` (add host names with `MCP_TLS_NAMES`); clients must trust it.
-- **Plain HTTP** on a non-loopback address works but prints a warning, since the token crosses the network unencrypted.
+- **HTTPS:** TLS needs the certificate (public, sent to clients) and its private key. Without them, a self-signed certificate is created in `mcp-tls/` for `localhost`, `127.0.0.1`, `::1`, this machine's host name and any names in `MCP_TLS_NAMES` (`install --tls-names` sets it). If that set of names changes, a new certificate is made; clients must trust it.
+- **Plain HTTP** on a non-loopback address works but prints a warning for each such address, since the token crosses the network unencrypted.
 - All callers share the configured MeshCentral logins.
 
 A static bearer token is a stopgap, not real authentication; see the to-do.
@@ -225,7 +270,7 @@ Updates are signed. Each release has a `SHA256SUMS` file and `SHA256SUMS.sig`, a
 
 1. Bump `version` in `Cargo.toml` and commit.
 2. Once per repository: add the secret `RELEASE_SIGNING_KEY` (Settings → Secrets and variables → Actions) containing the PEM private key whose public half is `PUBLIC_KEY_HEX` in `src/update.rs`. Keep the key file out of git.
-3. Push a tag matching the version: `git tag v0.2.0 && git push origin v0.2.0`.
+3. Push a tag matching the version: `git tag v0.3.0 && git push origin v0.3.0`.
 
 `.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, builds Windows x64, Linux x64 and arm64, and macOS x64 and arm64, writes and signs `SHA256SUMS`, and publishes the GitHub release. It refuses to publish if the signing key is missing.
 

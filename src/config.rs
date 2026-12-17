@@ -2,7 +2,8 @@
 //!
 //! The settings file is the first of: `--config <file>`, `MESHMCP_CONFIG`, `.env`
 //! in the working directory (running from a checkout), then `config.env` in the
-//! per-user config folder (an installed copy). Data files (HTTP token, TLS
+//! per-user config folder (an installed copy), then `config.env` in the
+//! machine-wide folder (`install --system`). Data files (HTTP token, TLS
 //! certificates, audit log) live next to whichever settings file was loaded, so a
 //! checkout keeps its data in place and an installed copy keeps it in its folder.
 //! Settings can also come straight from the environment (e.g. an MCP client's
@@ -55,6 +56,20 @@ pub fn user_dir() -> Option<PathBuf> {
     Some(base.join("meshcentral-mcp"))
 }
 
+/// The machine-wide config folder (`install --system`):
+/// `%ProgramData%\meshcentral-mcp`, or `/etc/meshcentral-mcp`.
+pub fn machine_dir() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("meshcentral-mcp")
+    } else {
+        PathBuf::from("/etc/meshcentral-mcp")
+    }
+}
+
 fn load_file(path: &Path) -> Result<Paths> {
     if !path.is_file() {
         bail!("settings file {} does not exist", path.display());
@@ -85,27 +100,28 @@ pub fn load(explicit: Option<String>) -> Result<Paths> {
     if local.is_file() {
         return load_file(&local);
     }
-    if let Some(dir) = user_dir() {
+    let user = user_dir();
+    for dir in user.iter().cloned().chain([machine_dir()]) {
         let file = dir.join("config.env");
         if file.is_file() {
             return load_file(&file);
         }
-        return Ok(Paths {
-            config: None,
-            data_dir: dir,
-        });
     }
     Ok(Paths {
         config: None,
-        data_dir: PathBuf::from("."),
+        data_dir: user.unwrap_or_else(|| PathBuf::from(".")),
     })
 }
 
 /// Create the per-user config folder and a template settings file in it (never
 /// overwriting one). Returns the file's path and whether it was created.
 pub fn init() -> Result<(PathBuf, bool)> {
-    let dir = user_dir().context("cannot work out the per-user config folder (no APPDATA/HOME)")?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    init_in(&user_dir().context("cannot work out the per-user config folder (no APPDATA/HOME)")?)
+}
+
+/// [`init`] in a given folder.
+pub fn init_in(dir: &Path) -> Result<(PathBuf, bool)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = dir.join("config.env");
     if file.exists() {
         return Ok((file, false));
@@ -114,9 +130,56 @@ pub fn init() -> Result<(PathBuf, bool)> {
     Ok((file, true))
 }
 
+/// `text` (a settings file) with each `KEY=value` set: an existing line for the
+/// key, commented out or not, is replaced; otherwise the line is appended.
+pub fn set_keys(text: &str, pairs: &[(&str, String)]) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    for (key, value) in pairs {
+        let new = format!("{key}={value}");
+        let is_key = |l: &str, commented: bool| {
+            let l = l.trim_start();
+            let l = if commented {
+                l.trim_start_matches('#').trim_start()
+            } else {
+                l
+            };
+            l.strip_prefix(key)
+                .is_some_and(|r| r.trim_start().starts_with('='))
+        };
+        if let Some(i) = lines
+            .iter()
+            .position(|l| is_key(l, false))
+            .or_else(|| lines.iter().position(|l| is_key(l, true)))
+        {
+            lines[i] = new;
+        } else {
+            lines.push(new);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_keys_are_replaced_or_added() {
+        let text = "A=1\n# MCP_LISTEN=0.0.0.0:8808\n# MCP_LISTEN_X=1\nB=2";
+        assert_eq!(
+            set_keys(
+                text,
+                &[
+                    ("MCP_LISTEN", "[::1]".into()),
+                    ("A", "3".into()),
+                    ("C", "4".into())
+                ]
+            ),
+            "A=3\nMCP_LISTEN=[::1]\n# MCP_LISTEN_X=1\nB=2\nC=4\n"
+        );
+    }
 
     #[test]
     fn relative_data_paths_live_next_to_the_settings() {
