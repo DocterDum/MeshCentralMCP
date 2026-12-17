@@ -17,14 +17,22 @@ use std::time::Duration;
 
 /// Public half of the release signing key.
 const PUBLIC_KEY_HEX: &str = "97225b17276ae84ae7b3fafb045404fc67ef8b566ae77b081a8cdf22035e1bb4";
-const DEFAULT_REPO: &str = "DocterDum/MeshCentralMCP";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn repo() -> String {
-    std::env::var("MESH_UPDATE_REPO")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+/// `[update] repo` from the settings, set once at startup.
+static REPO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Use `repo` (`owner/name`) instead of the default for updates.
+pub fn set_repo(repo: &str) {
+    let repo = repo.trim();
+    if !repo.is_empty() {
+        let _ = REPO.set(repo.to_string());
+    }
+}
+
+fn repo() -> &'static str {
+    REPO.get()
+        .map_or(crate::config::DEFAULT_REPO, String::as_str)
 }
 
 /// This platform's release asset name.
@@ -149,11 +157,8 @@ pub fn check() -> Result<Option<String>> {
 }
 
 /// In the background, say on stderr if a newer release exists (never on stdout,
-/// which carries MCP in stdio mode). `MESH_UPDATE_CHECK=0` turns it off.
+/// which carries MCP in stdio mode). `[update] check = false` turns it off.
 pub fn spawn_startup_check() {
-    if std::env::var("MESH_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") {
-        return;
-    }
     tokio::task::spawn_blocking(|| {
         if let Ok(Some(tag)) = check() {
             eprintln!(

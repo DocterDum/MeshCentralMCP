@@ -91,6 +91,8 @@ pub struct Options {
     pub tls: bool,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
+    /// Extra names for a self-signed certificate.
+    pub tls_names: Vec<String>,
     pub new_token: bool,
     /// Where the bearer token is kept.
     pub token_file: PathBuf,
@@ -138,9 +140,9 @@ fn cert_paths(o: &Options) -> Result<(PathBuf, PathBuf)> {
     );
     let (cert, key) = (o.tls_dir.join("cert.pem"), o.tls_dir.join("key.pem"));
     // The names the certificate was made for are kept alongside it; a change
-    // (new host name, MCP_TLS_NAMES edited) makes a new certificate.
+    // (new host name, tls_names edited) makes a new certificate.
     let names_file = o.tls_dir.join("names.txt");
-    let names = tls_names(host_name(), std::env::var("MCP_TLS_NAMES").ok().as_deref());
+    let names = tls_names(host_name(), &o.tls_names);
     let names_text = names.join("\n");
     let same_names = std::fs::read_to_string(&names_file).is_ok_and(|t| t.trim() == names_text);
     if !cert.exists() || !key.exists() || !same_names {
@@ -160,16 +162,16 @@ fn cert_paths(o: &Options) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// Names for the self-signed certificate: loopback, the host name and the
-/// comma-separated `extra` names, without duplicates.
-fn tls_names(host: Option<String>, extra: Option<&str>) -> Vec<String> {
+/// `extra` names (each may be a comma-separated list), without duplicates.
+fn tls_names(host: Option<String>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = ["localhost", "127.0.0.1", "::1"]
         .into_iter()
         .map(String::from)
         .chain(host)
         .chain(
             extra
-                .unwrap_or("")
-                .split(',')
+                .iter()
+                .flat_map(|e| e.split(','))
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty()),
         )
@@ -307,7 +309,10 @@ mod tests {
     #[test]
     fn certificate_names() {
         assert_eq!(
-            tls_names(Some("pc1".into()), Some(" MCP.example.com, pc1,,10.0.0.5")),
+            tls_names(
+                Some("pc1".into()),
+                &[" MCP.example.com, pc1,".into(), ",10.0.0.5".into()]
+            ),
             [
                 "localhost",
                 "127.0.0.1",
@@ -317,6 +322,6 @@ mod tests {
                 "10.0.0.5"
             ]
         );
-        assert_eq!(tls_names(None, None), ["localhost", "127.0.0.1", "::1"]);
+        assert_eq!(tls_names(None, &[]), ["localhost", "127.0.0.1", "::1"]);
     }
 }

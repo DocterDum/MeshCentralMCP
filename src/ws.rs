@@ -3,7 +3,7 @@
 //! the server's certificate.
 //!
 //! Normally the certificate must chain to a trusted root and match the host name.
-//! With `MESH_TLS_INSECURE` (per server) any certificate is accepted, for lab
+//! With `tls_insecure` (per server) any certificate is accepted, for lab
 //! servers with a self-signed one. The TLS handshake signature is still checked,
 //! so the connection is encrypted to whoever holds the presented certificate's
 //! key, but nothing proves that is the real server.

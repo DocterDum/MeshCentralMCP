@@ -7,3 +7,4 @@ target/
 mcp-http-token.txt
 mcp-tls/
 release-signing-key.pem
+config.toml

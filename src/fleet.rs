@@ -7,11 +7,9 @@
 //! server prefix (`acme:node//...`) to force one. With a single server there is
 //! no lookup at all.
 //!
-//! Settings: one server is `MESH_SERVER_URL`, `MESH_TOKEN_USER`, `MESH_TOKEN_PASS`.
-//! Several are `MESH_INSTANCES=acme,home` plus `MESH_ACME_SERVER_URL`,
-//! `MESH_ACME_TOKEN_USER`, `MESH_ACME_TOKEN_PASS` and so on. `MESH_TLS_INSECURE`
-//! (or `MESH_ACME_TLS_INSECURE`) skips certificate verification for that server.
+//! Settings: one `[instances.<name>]` table per server in `config.toml`.
 
+use crate::config;
 use crate::mesh::{Credentials, Group, Mesh, Node};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -31,83 +29,26 @@ pub struct Fleet {
 /// One server's listing, or why it failed.
 pub type Listing = (usize, Result<(Vec<Group>, Vec<Node>)>);
 
-fn var(name: &str) -> Result<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .with_context(|| {
-            format!("{name} is not set (run `meshcentral-mcp init`, or see .env.example)")
-        })
-}
-
-/// An on/off setting: 1/true/yes or 0/false/no (any case); unset or empty is off.
-fn flag(name: &str) -> Result<bool> {
-    parse_flag(name, std::env::var(name).ok().as_deref())
-}
-
-fn parse_flag(name: &str, value: Option<&str>) -> Result<bool> {
-    match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => Ok(true),
-        "" | "0" | "false" | "no" => Ok(false),
-        other => bail!("{name} must be 1, true or yes (or 0, false, no), not '{other}'"),
-    }
-}
-
 impl Fleet {
-    pub fn from_env() -> Result<Self> {
-        let mut instances = Vec::new();
-        match std::env::var("MESH_INSTANCES")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        {
-            None => instances.push(Instance {
-                name: "default".into(),
-                mesh: Arc::new(Mesh::new(
-                    var("MESH_SERVER_URL")?,
-                    Credentials {
-                        user: var("MESH_TOKEN_USER")?,
-                        pass: var("MESH_TOKEN_PASS")?,
-                    },
-                    flag("MESH_TLS_INSECURE")?,
-                )),
-            }),
-            Some(list) => {
-                for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                    if name.contains(':') {
-                        bail!("instance name '{name}' can't contain ':'");
-                    }
-                    if instances
-                        .iter()
-                        .any(|i: &Instance| i.name.eq_ignore_ascii_case(name))
-                    {
-                        bail!("instance '{name}' is listed twice in MESH_INSTANCES");
-                    }
-                    let key: String = name
-                        .to_ascii_uppercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect();
-                    instances.push(Instance {
-                        name: name.to_string(),
-                        mesh: Arc::new(Mesh::new(
-                            var(&format!("MESH_{key}_SERVER_URL"))?,
-                            Credentials {
-                                user: var(&format!("MESH_{key}_TOKEN_USER"))?,
-                                pass: var(&format!("MESH_{key}_TOKEN_PASS"))?,
-                            },
-                            flag(&format!("MESH_{key}_TLS_INSECURE"))?,
-                        )),
-                    });
-                }
-                if instances.is_empty() {
-                    bail!("MESH_INSTANCES is set but names no instances");
-                }
-            }
-        }
-        Ok(Fleet {
-            instances,
+    /// The servers from the `[instances.<name>]` tables (already checked).
+    pub fn new(instances: &indexmap::IndexMap<String, config::Instance>) -> Self {
+        Fleet {
+            instances: instances
+                .iter()
+                .map(|(name, i)| Instance {
+                    name: name.clone(),
+                    mesh: Arc::new(Mesh::new(
+                        i.url.trim().to_string(),
+                        Credentials {
+                            user: i.token_user.trim().to_string(),
+                            pass: i.token_pass.trim().to_string(),
+                        },
+                        i.tls_insecure,
+                    )),
+                })
+                .collect(),
             index: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     pub fn multi(&self) -> bool {
@@ -257,40 +198,14 @@ mod tests {
     }
 
     #[test]
-    fn tls_insecure_accepts_yes_words_and_defaults_off() {
-        for v in ["1", "true", "TRUE", "Yes", " yes "] {
-            assert!(parse_flag("X", Some(v)).unwrap(), "{v}");
-        }
-        for v in [
-            None,
-            Some(""),
-            Some(" "),
-            Some("0"),
-            Some("False"),
-            Some("no"),
-        ] {
-            assert!(!parse_flag("X", v).unwrap(), "{v:?}");
-        }
-        let e = parse_flag("MESH_TLS_INSECURE", Some("maybe")).unwrap_err();
-        assert!(e.to_string().contains("MESH_TLS_INSECURE"));
-    }
-
-    #[test]
     fn tls_insecure_is_read_per_instance() {
-        // SAFETY: only this test touches these variables.
-        unsafe {
-            std::env::set_var("MESH_INSTANCES", "lab-1, prod");
-            for k in ["LAB_1", "PROD"] {
-                std::env::set_var(format!("MESH_{k}_SERVER_URL"), "https://m.example");
-                std::env::set_var(format!("MESH_{k}_TOKEN_USER"), "u");
-                std::env::set_var(format!("MESH_{k}_TOKEN_PASS"), "p");
-            }
-            std::env::set_var("MESH_LAB_1_TLS_INSECURE", "yes");
-        }
-        let f = Fleet::from_env().unwrap();
-        unsafe {
-            std::env::remove_var("MESH_INSTANCES");
-        }
+        let s = config::Settings::parse(
+            "[instances.lab-1]\nurl = \"https://m.example\"\ntoken_user = \"u\"\ntoken_pass = \"p\"\ntls_insecure = true\n\
+             [instances.prod]\nurl = \"https://m.example\"\ntoken_user = \"u\"\ntoken_pass = \"p\"\n",
+        )
+        .unwrap();
+        let f = Fleet::new(&s.instances);
+        assert_eq!(f.instances[0].name, "lab-1");
         assert!(f.instances[0].mesh.insecure());
         assert!(!f.instances[1].mesh.insecure());
     }

@@ -1,0 +1,56 @@
+# meshcentral-mcp settings. Lines starting with # are comments.
+# Relative paths below are resolved next to this file.
+
+# MeshCentral servers: one [instances.<name>] table each, with a login token
+# created in My Account. At least one is required. The name is used as written
+# (it can't contain ':'); quote it if it has spaces or dots: [instances."my server"].
+# With several servers, listings show the name and ids can be prefixed with it
+# (main:node//...) to pick the server.
+[instances.main]
+url = "https://mesh.example.com"
+token_user = "~t:xxxxxxxxxxxxxxxx"
+token_pass = "xxxxxxxxxxxxxxxxxxxx"
+# Lab servers with a self-signed certificate only: skip TLS certificate
+# verification. This removes protection against someone impersonating the server.
+# tls_insecure = true
+
+# [instances.home]
+# url = "https://mesh.home.example"
+# token_user = "~t:xxxxxxxxxxxxxxxx"
+# token_pass = "xxxxxxxxxxxxxxxxxxxx"
+
+# How MCP clients connect (command-line flags override these).
+[server]
+# stdio (default: the client starts this program), http or https.
+# transport = "https"
+# Addresses for http/https; the port is optional (default 8808). IPv4 and IPv6
+# both work: "0.0.0.0", "10.0.0.5:9000", "::", "[::1]:9000".
+# Default: all interfaces, IPv4 and IPv6, port 8808. Use ["127.0.0.1", "[::1]"] for local only.
+# listen = ["127.0.0.1", "[::1]"]
+# https only: PEM certificate and its private key. Both are needed. If unset, a
+# self-signed certificate is created in mcp-tls/ next to this file.
+# tls_cert = "/etc/ssl/mcp/fullchain.pem"
+# tls_key = "/etc/ssl/mcp/privkey.pem"
+# Extra host names or IPs for the self-signed certificate. It always covers
+# localhost, 127.0.0.1, ::1 and this machine's host name, and is remade if the names change.
+# tls_names = ["mcp.example.com"]
+# http/https: the bearer token (meshmcp_...) is generated on first start and stored here.
+# token_file = "mcp-http-token.txt"
+
+[audit]
+# JSONL log of every command, terminal input, file operation and desktop action.
+# log = "audit.jsonl"
+
+[terminal]
+# Most terminal sessions that may be open at once (0 = unlimited).
+# max_sessions = 10
+
+[desktop]
+# Seconds a remote-desktop connection may sit unused before it is closed.
+# idle_secs = 120
+
+[update]
+# Check GitHub for a newer release at startup and say so on stderr.
+# check = true
+# GitHub repository that updates come from.
+# repo = "DocterDum/MeshCentralMCP"

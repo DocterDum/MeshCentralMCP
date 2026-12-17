@@ -13,6 +13,7 @@ mod update;
 mod ws;
 
 use anyhow::{Context, Result};
+use config::Transport;
 use fleet::Fleet;
 use rmcp::ServiceExt;
 use server::{Config, MeshServer};
@@ -25,7 +26,7 @@ Usage:
   meshcentral-mcp                      serve MCP over stdio (default)
   meshcentral-mcp --http [addrs]       serve over HTTP  (default: all IPv4 and IPv6 addresses, port 8808)
   meshcentral-mcp --https [addrs]      serve over HTTPS (--tls-cert/--tls-key, or a self-signed cert)
-  meshcentral-mcp init                 create a settings file in the per-user config folder
+  meshcentral-mcp init                 create config.toml in the per-user config folder
   meshcentral-mcp install [options]    install this program (see below)
   meshcentral-mcp uninstall [--system] [--purge] [--dry-run]
   meshcentral-mcp update               install the latest signed release (--check: only report)
@@ -33,7 +34,9 @@ Usage:
   meshcentral-mcp --version
 
 Options:
-  --config <file>     settings file (default: ./.env, then the per-user, then the machine-wide config.env)
+  --config <file>     settings file (default: ./config.toml, then the per-user, then the machine-wide config.toml)
+  --tls-cert F --tls-key F, --tls-names a,b
+                      override [server] tls_cert, tls_key, tls_names
   --new-token         replace the HTTP bearer token
   addrs               comma-separated and/or repeated flag: 0.0.0.0, 10.0.0.5:9000, ::, [::1]:9000
 
@@ -67,15 +70,14 @@ fn flag_all(args: &[String], name: &str) -> Option<Vec<String>> {
     found
 }
 
-/// Value of `--name <value>`, falling back to an environment variable.
-fn setting(args: &[String], name: &str, var: &str) -> Result<Option<String>> {
+/// Value of `--name <value>`; an error if the flag is given without one.
+fn opt(args: &[String], name: &str) -> Result<Option<String>> {
     match flag(args, name) {
         Some(Some(v)) => Ok(Some(v)),
         Some(None) => anyhow::bail!("{name} needs a value"),
-        None => Ok(std::env::var(var).ok().filter(|v| !v.is_empty())),
+        None => Ok(None),
     }
 }
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -92,7 +94,10 @@ async fn main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     if args.get(1).map(String::as_str) == Some("update") {
-        return update::run(&args[2..]);
+        let a = &args[2..];
+        let file = config::find(opt(a, "--config")?.as_deref())?;
+        update::set_repo(&config::read_lenient(file.as_deref()).update.repo);
+        return update::run(a);
     }
     if args.get(1).map(String::as_str) == Some("install") {
         let a = &args[2..];
@@ -100,9 +105,9 @@ async fn main() -> Result<()> {
             system: a.iter().any(|x| x == "--system"),
             http: flag_all(a, "--http"),
             https: flag_all(a, "--https"),
-            tls_cert: setting(a, "--tls-cert", "")?,
-            tls_key: setting(a, "--tls-key", "")?,
-            tls_names: setting(a, "--tls-names", "")?,
+            tls_cert: opt(a, "--tls-cert")?,
+            tls_key: opt(a, "--tls-key")?,
+            tls_names: opt(a, "--tls-names")?,
             add_to_claude: if a.iter().any(|x| x == "--add-to-claude") {
                 Some(true)
             } else if a.iter().any(|x| x == "--no-claude") {
@@ -134,28 +139,21 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let paths = config::load(setting(&args, "--config", "")?)?;
-    update::spawn_startup_check();
+    let (settings, paths) = config::load(opt(&args, "--config")?.as_deref())?;
+    update::set_repo(&settings.update.repo);
+    if settings.update.check {
+        update::spawn_startup_check();
+    }
 
     let cfg = Arc::new(Config {
         audit_path: paths
-            .data(std::env::var("MESH_AUDIT_LOG").ok(), "audit.jsonl")
+            .data(settings.audit.log.as_deref(), "audit.jsonl")
             .to_string_lossy()
             .into_owned(),
         sessions: Default::default(),
-        // Open terminal sessions allowed at once; 0 = unlimited.
-        max_terminals: match std::env::var("MESH_MAX_TERMINALS")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        {
-            Some(v) => v
-                .trim()
-                .parse()
-                .context("MESH_MAX_TERMINALS must be a whole number (0 = unlimited)")?,
-            None => 10,
-        },
+        max_terminals: settings.terminal.max_sessions,
     });
-    let fleet = Arc::new(Fleet::from_env()?);
+    let fleet = Arc::new(Fleet::new(&settings.instances));
     for i in fleet.instances.iter().filter(|i| i.mesh.insecure()) {
         eprintln!(
             "meshcentral-mcp: WARNING: TLS certificate verification is OFF for '{}' ({}); anyone able to intercept the connection can impersonate that server",
@@ -164,23 +162,13 @@ async fn main() -> Result<()> {
         );
     }
     // Remote-desktop connections are kept open between calls; close idle ones.
-    let desktop_idle = match std::env::var("MESH_DESKTOP_IDLE_SECS")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(v) => v
-            .trim()
-            .parse()
-            .context("MESH_DESKTOP_IDLE_SECS must be a whole number of seconds")?,
-        None => 120,
-    };
     server::spawn_desktop_reaper(
         cfg.sessions.clone(),
-        std::time::Duration::from_secs(desktop_idle),
+        std::time::Duration::from_secs(settings.desktop.idle_secs),
     );
 
-    // Transport: MCP_TRANSPORT in the settings (stdio, http or https), or --http / --https.
-    // Flags override the settings. The default is stdio.
+    // Transport: [server] transport in the settings, or --http / --https, which
+    // override it. The default is stdio.
     let flag_http = flag_all(&args, "--http");
     let flag_https = flag_all(&args, "--https");
     anyhow::ensure!(
@@ -188,45 +176,48 @@ async fn main() -> Result<()> {
         "use either --http or --https, not both"
     );
     let transport = if flag_https.is_some() {
-        "https".to_string()
+        Transport::Https
     } else if flag_http.is_some() {
-        "http".to_string()
+        Transport::Http
     } else {
-        std::env::var("MCP_TRANSPORT")
-            .unwrap_or_else(|_| "stdio".into())
-            .to_ascii_lowercase()
+        settings.server.transport
     };
-    if transport != "stdio" {
-        anyhow::ensure!(
-            transport == "http" || transport == "https",
-            "MCP_TRANSPORT must be stdio, http or https"
-        );
+    if transport != Transport::Stdio {
+        let server = settings.server;
         let listen = flag_https
             .or(flag_http)
             .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var("MCP_LISTEN").ok().map(|v| vec![v]))
-            .unwrap_or_default();
+            .unwrap_or(server.listen);
         let addrs = http::parse_listen(&listen)?;
         eprintln!("meshcentral-mcp {}", env!("CARGO_PKG_VERSION"));
-        if let Some(c) = &paths.config {
-            eprintln!("meshcentral-mcp: settings from {}", c.display());
-        }
+        eprintln!("meshcentral-mcp: settings from {}", paths.config.display());
+        // A certificate from the command line replaces the one in the settings;
+        // relative paths in the settings are next to the settings file.
+        let (cert_flag, key_flag) = (opt(&args, "--tls-cert")?, opt(&args, "--tls-key")?);
+        let (tls_cert, tls_key) = if cert_flag.is_some() || key_flag.is_some() {
+            (cert_flag, key_flag)
+        } else {
+            let p = |v: Option<String>| {
+                v.map(|v| paths.data(Some(&v), "").to_string_lossy().into_owned())
+            };
+            (p(server.tls_cert), p(server.tls_key))
+        };
         let opts = http::Options {
             default_addrs: listen.iter().all(|v| v.trim().is_empty()),
             addrs,
-            tls: transport == "https",
-            tls_cert: setting(&args, "--tls-cert", "MCP_TLS_CERT")?,
-            tls_key: setting(&args, "--tls-key", "MCP_TLS_KEY")?,
+            tls: transport == Transport::Https,
+            tls_cert,
+            tls_key,
+            tls_names: match opt(&args, "--tls-names")? {
+                Some(n) => vec![n],
+                None => server.tls_names,
+            },
             new_token: args.iter().any(|a| a == "--new-token"),
-            token_file: paths.data(
-                std::env::var("MCP_HTTP_TOKEN_FILE").ok(),
-                "mcp-http-token.txt",
-            ),
+            token_file: paths.data(server.token_file.as_deref(), "mcp-http-token.txt"),
             tls_dir: paths.data(None, "mcp-tls"),
         };
         return http::serve(opts, fleet, cfg).await;
     }
-
     let svc = MeshServer::new(fleet, cfg)
         .serve(rmcp::transport::stdio())
         .await

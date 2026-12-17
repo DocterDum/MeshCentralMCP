@@ -1104,13 +1104,13 @@ impl MeshServer {
         self.check_cap_locked(&mut self.cfg.sessions.map.lock().unwrap())
     }
 
-    /// Enforce MESH_MAX_TERMINALS (0 = unlimited), forgetting sessions that have closed.
+    /// Enforce `[terminal] max_sessions` (0 = unlimited), forgetting sessions that have closed.
     fn check_cap_locked(&self, map: &mut HashMap<String, Session>) -> Result<(), ErrorData> {
         map.retain(|_, s| !s.term.is_closed());
         let max = self.cfg.max_terminals;
         if max > 0 && map.len() >= max {
             return Err(err(format!(
-                "{} terminal sessions are already open (limit {max}, set MESH_MAX_TERMINALS; 0 = unlimited). Close one with mesh_terminal close; mesh_terminal list shows them.",
+                "{} terminal sessions are already open (limit {max}, set [terminal] max_sessions in config.toml; 0 = unlimited). Close one with mesh_terminal close; mesh_terminal list shows them.",
                 map.len()
             )));
         }

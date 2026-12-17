@@ -35,7 +35,7 @@ Timing out only stops the *wait*. MeshCentral can't cancel a `runcommands` reque
 
 State (`cd`, variables) persists between calls. The server runs a terminal emulator (the `vt100` crate) and returns the plain text the screen showed: no escape codes, overwritten text resolved, progress bars at their final state. Each read returns what is new since the last one, prompt included. Up to 20,000 scrolled-off lines are kept per session.
 
-Sessions are server-wide, not tied to an MCP client session (some clients open a fresh MCP session for every call). A session ends when it is closed, the shell exits, the device drops or the server stops. There is no idle timeout. At most `MESH_MAX_TERMINALS` (default 10, `0` = unlimited) can be open at once.
+Sessions are server-wide, not tied to an MCP client session (some clients open a fresh MCP session for every call). A session ends when it is closed, the shell exits, the device drops or the server stops. There is no idle timeout. At most `[terminal] max_sessions` (default 10, `0` = unlimited) can be open at once.
 
 ### Files
 
@@ -57,13 +57,13 @@ Sessions are server-wide, not tied to an MCP client session (some clients open a
 | `wait` | `ms` to pause before the next step |
 | `clipboard_get` / `clipboard_set` | read the logged-in user's clipboard text, or set it to `text` |
 
-Coordinates are screen pixels of the monitor shown. `display` picks it on multi-monitor devices: `0` = all monitors as one image, `1`-`N` = one monitor; the choice is remembered per device. The connection is kept open between calls, so a consent prompt (if the device group requires one) shows once; `wait_secs` (default 30) is how long to wait for the device to join. It is closed after `MESH_DESKTOP_IDLE_SECS` (default 120) without use.
+Coordinates are screen pixels of the monitor shown. `display` picks it on multi-monitor devices: `0` = all monitors as one image, `1`-`N` = one monitor; the choice is remembered per device. The connection is kept open between calls, so a consent prompt (if the device group requires one) shows once; `wait_secs` (default 30) is how long to wait for the device to join. It is closed after `[desktop] idle_secs` (default 120) seconds without use.
 
 ## Setup
 
 1. In MeshCentral, create a login token (My Account).
 2. Install it (below), or download the binary from [Releases](https://github.com/DocterDum/MeshCentralMCP/releases), or build it with `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
-3. Fill in the settings file that `install` (or `meshcentral-mcp init`) created in the per-user config folder. In a checkout you can instead copy `.env.example` to `.env`.
+3. Fill in `config.toml`, the settings file that `install` (or `meshcentral-mcp init`) created in the per-user config folder. In a checkout you can instead copy `config.example.toml` to `config.toml`.
 
 ### Install
 
@@ -91,8 +91,8 @@ meshcentral-mcp install [--system] [--http [addrs] | --https [addrs]] [--tls-cer
 ```
 
 - Copies the program to `%LOCALAPPDATA%\Programs\meshcentral-mcp` (Windows) or `~/.local/share/meshcentral-mcp` (Linux/macOS). With `--system`, for all users: `%ProgramFiles%\meshcentral-mcp` or `/opt/meshcentral-mcp`; run it as administrator / with sudo.
-- Creates the settings file if there is none: the per-user `config.env` (see Settings), or with `--system` the machine-wide `%ProgramData%\meshcentral-mcp\config.env` or `/etc/meshcentral-mcp/config.env`, readable only by administrators/root.
-- `--http` / `--https` also start the server at startup in that mode. Addresses given are written to `MCP_LISTEN`, `--tls-cert`/`--tls-key` to `MCP_TLS_CERT`/`MCP_TLS_KEY`, `--tls-names` to `MCP_TLS_NAMES`; the startup entry runs `meshcentral-mcp --http|--https --config <settings file>`:
+- Creates the settings file if there is none: the per-user `config.toml` (see Settings), or with `--system` the machine-wide `%ProgramData%\meshcentral-mcp\config.toml` or `/etc/meshcentral-mcp/config.toml`, readable only by administrators/root.
+- `--http` / `--https` also start the server at startup in that mode. Addresses given are written to `listen` in its `[server]` table, `--tls-cert`/`--tls-key` to `tls_cert`/`tls_key` (as absolute paths), `--tls-names` to `tls_names` (comments and other settings are kept); the startup entry runs `meshcentral-mcp --http|--https --config <settings file>`:
   - Windows: a scheduled task. Per user, `meshcentral-mcp-<user>`, at logon of that user (it runs in the user's session, with a console window); with `--system`, `meshcentral-mcp`, at boot as SYSTEM.
   - Linux: a systemd unit, `~/.config/systemd/user/meshcentral-mcp.service` (runs while you are logged in; `loginctl enable-linger` starts it at boot) or with `--system` `/etc/systemd/system/meshcentral-mcp.service` (as root). Logs: `journalctl [--user] -u meshcentral-mcp`.
   - macOS: a launchd job, `~/Library/LaunchAgents/io.github.docterdum.meshcentral-mcp.plist` or with `--system` in `/Library/LaunchDaemons`. Log: `server.log` next to the settings.
@@ -109,61 +109,67 @@ Removes the startup task/unit, the program folder and any top-level `meshcentral
 
 ### Settings
 
-The settings file is the first one found of:
+All settings live in one TOML file, `config.toml`. Environment variables are not read. The file used is the first one found of:
 
 1. `--config <file>`
-2. `MESHMCP_CONFIG` (environment variable)
-3. `.env` in the working directory
-4. `config.env` in the per-user config folder: `%APPDATA%\meshcentral-mcp` on Windows, `~/Library/Application Support/meshcentral-mcp` on macOS, `$XDG_CONFIG_HOME/meshcentral-mcp` (default `~/.config/meshcentral-mcp`) on Linux
-5. `config.env` in the machine-wide folder (`install --system`): `%ProgramData%\meshcentral-mcp` on Windows, `/etc/meshcentral-mcp` on Linux and macOS
+2. `config.toml` in the working directory (running from a checkout)
+3. `config.toml` in the per-user config folder: `%APPDATA%\meshcentral-mcp` on Windows, `~/Library/Application Support/meshcentral-mcp` on macOS, `$XDG_CONFIG_HOME/meshcentral-mcp` (default `~/.config/meshcentral-mcp`) on Linux
+4. `config.toml` in the machine-wide folder (`install --system`): `%ProgramData%\meshcentral-mcp` on Windows, `/etc/meshcentral-mcp` on Linux and macOS
 
-Settings can also come straight from the environment (for example an MCP client's `env` block); those win over the file. Data files (audit log, HTTP token, `mcp-tls/`) live next to the settings file that was loaded, or in the per-user folder if none was.
+Data files (audit log, HTTP token, `mcp-tls/`) live next to the settings file, and relative paths in it (`token_file`, `tls_cert`, `tls_key`, `log`) are resolved from there. Unknown keys and tables are an error, so a typo is reported (with the file, line and key) instead of being ignored. Command-line flags (`--http`, `--https`, `--tls-cert`, `--tls-key`, `--tls-names`, `--new-token`) override the file.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `MESH_SERVER_URL` | | MeshCentral server, e.g. `https://mesh.example.com` |
-| `MESH_TOKEN_USER`, `MESH_TOKEN_PASS` | | Login token from My Account |
-| `MESH_INSTANCES` | | Several servers, e.g. `acme,home` (see below) |
-| `MESH_<NAME>_SERVER_URL`, `MESH_<NAME>_TOKEN_USER`, `MESH_<NAME>_TOKEN_PASS` | | Settings for each instance |
-| `MESH_TLS_INSECURE`, `MESH_<NAME>_TLS_INSECURE` | off | `1`/`true`/`yes` skips TLS certificate verification for that server (lab servers only, see below) |
-| `MESH_AUDIT_LOG` | `audit.jsonl` | Audit log path |
-| `MESH_MAX_TERMINALS` | `10` | Open terminal sessions allowed at once (`0` = unlimited) |
-| `MESH_DESKTOP_IDLE_SECS` | `120` | Close an unused remote-desktop connection after this long |
-| `MESH_UPDATE_CHECK` | on | `0` turns off the startup check for a newer release |
-| `MESH_UPDATE_REPO` | `DocterDum/MeshCentralMCP` | GitHub repository updates come from |
-| `MCP_TRANSPORT` | `stdio` | `stdio`, `http` or `https` |
-| `MCP_LISTEN` | all IPv4 and IPv6, port 8808 | HTTP/HTTPS listen addresses, comma separated |
-| `MCP_TLS_CERT`, `MCP_TLS_KEY` | | HTTPS certificate and private key (PEM) |
-| `MCP_TLS_NAMES` | | Extra host names/IPs for the self-signed certificate (comma separated) |
-| `MCP_HTTP_TOKEN_FILE` | `mcp-http-token.txt` | Where the HTTP bearer token is stored |
+Everything except one `[instances.<name>]` table is optional; from `[server]` on, the values shown are the defaults (`config.example.toml` has the same with comments):
 
-`.env.example` has the same list with comments.
+```toml
+# One table per MeshCentral server (at least one), with a login token from My Account.
+[instances.acme]
+url = "https://mesh.acme.example"
+token_user = "~t:xxxxxxxxxxxxxxxx"
+token_pass = "xxxxxxxxxxxxxxxxxxxx"
+tls_insecure = false             # true skips certificate verification (lab servers only, see below)
+
+[instances.lab]
+url = "https://172.25.169.69:4443"
+token_user = "~t:xxxxxxxxxxxxxxxx"
+token_pass = "xxxxxxxxxxxxxxxxxxxx"
+tls_insecure = true
+
+[server]
+transport = "stdio"              # stdio, http or https
+listen = []                      # HTTP/HTTPS addresses; empty = all IPv4 and IPv6, port 8808
+# tls_cert = "fullchain.pem"     # HTTPS certificate and private key (PEM); unset = self-signed
+# tls_key = "privkey.pem"
+tls_names = []                   # extra host names/IPs for the self-signed certificate
+token_file = "mcp-http-token.txt"  # where the HTTP bearer token is stored
+
+[audit]
+log = "audit.jsonl"              # JSONL log of every command and action
+
+[terminal]
+max_sessions = 10                # open terminal sessions allowed at once (0 = unlimited)
+
+[desktop]
+idle_secs = 120                  # close an unused remote-desktop connection after this long
+
+[update]
+check = true                     # say on stderr when a newer release exists
+repo = "DocterDum/MeshCentralMCP"  # GitHub repository updates come from
+```
 
 ### Several MeshCentral servers
 
-Set `MESH_INSTANCES` to a list of names and give each its own URL and token; the name is upper-cased, with anything other than letters and digits turned into `_`:
+Each `[instances.<name>]` table is one server. The name is used exactly as written; it can't contain `:`, and names that differ only in case are rejected. Quote names with spaces or dots: `[instances."home lab"]`.
 
-```
-MESH_INSTANCES=acme,home
-MESH_ACME_SERVER_URL=https://mesh.acme.example
-MESH_ACME_TOKEN_USER=~t:...
-MESH_ACME_TOKEN_PASS=...
-MESH_HOME_SERVER_URL=https://mesh.home.example
-MESH_HOME_TOKEN_USER=~t:...
-MESH_HOME_TOKEN_PASS=...
-```
-
-Listings then show an `instance` column and accept an `instance` filter. Devices are still addressed by id alone: the server remembers which instance each id came from. To force one, prefix the id: `acme:node//...`. Command ids from `mesh_run_command` carry the instance too (e.g. `acme:run2`). If one server is down, the others still answer.
-
+With a single instance nothing changes in the tools. With several, listings show an `instance` column and accept an `instance` filter. Devices are still addressed by id alone: the server remembers which instance each id came from. To force one, prefix the id: `acme:node//...`. Command ids from `mesh_run_command` carry the instance too (e.g. `acme:run2`). If one server is down, the others still answer.
 ### Self-signed MeshCentral servers
 
-By default the MeshCentral server's certificate must be trusted by the system and match its host name. For a lab server with a self-signed certificate (such as the one MeshCentral makes for itself), `MESH_TLS_INSECURE=1` turns certificate verification off for that server; with several servers, set `MESH_<NAME>_TLS_INSECURE=1` on just the ones that need it. It covers every connection to that server: the control channel and the terminal, file and desktop tunnels. The connection is still encrypted, but nothing checks that it goes to the real server, so anyone who can intercept the traffic can impersonate it and receive the login token and everything sent to devices. Use it only for lab or test servers, never across networks you don't trust. A warning is printed on stderr at startup for each server with verification off.
+By default the MeshCentral server's certificate must be trusted by the system and match its host name. For a lab server with a self-signed certificate (such as the one MeshCentral makes for itself), `tls_insecure = true` in its `[instances.<name>]` table turns certificate verification off for that server only. It covers every connection to that server: the control channel and the terminal, file and desktop tunnels. The connection is still encrypted, but nothing checks that it goes to the real server, so anyone who can intercept the traffic can impersonate it and receive the login token and everything sent to devices. Use it only for lab or test servers, never across networks you don't trust. A warning is printed on stderr at startup for each server with verification off.
 
 ## Connecting a client
 
 Stdio mode (the default) means the client starts the server itself as a local process. HTTP/HTTPS mode means you run the server and the client connects to its URL.
 
-`meshcentral-mcp install --add-to-claude` adds the stdio entries below for you. A client that starts the server from another folder won't see a `.env` in the repo. Use `meshcentral-mcp init` (the per-user file is found from anywhere), pass `--config`, or set the variables in the client's `env` block (examples below).
+`meshcentral-mcp install --add-to-claude` adds the stdio entries below for you. A client that starts the server from another folder won't see a `config.toml` in the repo. Use `meshcentral-mcp init` (the per-user file is found from anywhere) or pass `--config` (examples below).
 
 ### Claude Desktop, stdio
 
@@ -187,14 +193,17 @@ If the file isn't where you expect, use the **Edit Config** button, which opens 
 }
 ```
 
-That uses the per-user settings file. To pass settings directly instead, add an `env` block:
+That uses the per-user `config.toml`. To use another settings file, pass it with `--config`:
 
 ```json
-      "env": {
-        "MESH_SERVER_URL": "https://mesh.example.com",
-        "MESH_TOKEN_USER": "~t:xxxxxxxxxxxxxxxx",
-        "MESH_TOKEN_PASS": "xxxxxxxxxxxxxxxxxxxx"
-      }
+{
+  "mcpServers": {
+    "meshcentral": {
+      "command": "C:\\path\\to\\meshcentral-mcp.exe",
+      "args": ["--config", "C:\\path\\to\\config.toml"]
+    }
+  }
+}
 ```
 
 Use absolute paths and double backslashes on Windows. Fully quit and restart Claude Desktop after editing. MCP logs are in `%APPDATA%\Claude\logs` (`mcp.log` and `mcp-server-meshcentral.log`).
@@ -205,7 +214,7 @@ Use absolute paths and double backslashes on Windows. Fully quit and restart Cla
 claude mcp add meshcentral --scope user -- C:\path\to\meshcentral-mcp.exe
 ```
 
-`--scope user` makes it available in every project and stores it in `~/.claude.json`. Omit it for the current project only, or use `--scope project` to write a shared `.mcp.json`. Add `--env MESH_SERVER_URL=... --env MESH_TOKEN_USER=... --env MESH_TOKEN_PASS=...` to pass settings directly.
+`--scope user` makes it available in every project and stores it in `~/.claude.json`. Omit it for the current project only, or use `--scope project` to write a shared `.mcp.json`. To use a settings file other than the default, add it after the program: `... -- C:\path\to\meshcentral-mcp.exe --config C:\path\to\config.toml`.
 
 ### Claude Code, HTTP or HTTPS
 
@@ -239,21 +248,22 @@ Not verified. Their remote connectors are expected to use OAuth rather than a st
 
 Configure it in the settings file:
 
-```
-MCP_TRANSPORT=https              # stdio (default), http or https
-MCP_LISTEN=127.0.0.1,[::1]       # optional; default is all interfaces, IPv4 and IPv6, port 8808
-MCP_TLS_CERT=/path/fullchain.pem # https only
-MCP_TLS_KEY=/path/privkey.pem
+```toml
+[server]
+transport = "https"              # stdio (default), http or https
+listen = ["127.0.0.1", "[::1]"]  # optional; default is all interfaces, IPv4 and IPv6, port 8808
+tls_cert = "/path/fullchain.pem" # https only
+tls_key = "/path/privkey.pem"
 ```
 
-Then run `meshcentral-mcp`. Command-line flags override the settings: `--http [addrs]`, `--https [addrs]`, `--tls-cert`, `--tls-key`.
+Then run `meshcentral-mcp`. Command-line flags override the settings: `--http [addrs]`, `--https [addrs]`, `--tls-cert`, `--tls-key`, `--tls-names`.
 
-**Listen addresses** (`MCP_LISTEN`, or after `--http`/`--https`) are a comma-separated list, and the flag can be repeated (`--https 10.0.0.5 --https [::1]:9000`). Each entry is an IPv4 or IPv6 address with an optional port (default 8808): `0.0.0.0`, `10.0.0.5:9000`, `::`, `[::]`, `[::1]:9000`. IPv4-only, IPv6-only and mixed lists all work. With no address the server listens on all interfaces, IPv4 and IPv6 (`0.0.0.0:8808` and `[::]:8808`, the IPv6 socket set to IPv6-only, so it behaves the same on Windows, Linux and macOS), so it accepts remote connections unless you give loopback addresses (`127.0.0.1,[::1]`).
+**Listen addresses** go in `[server] listen` as a list (`["127.0.0.1", "[::1]"]`), or after `--http`/`--https` as a comma-separated list, and the flag can be repeated (`--https 10.0.0.5 --https [::1]:9000`). Each entry is an IPv4 or IPv6 address with an optional port (default 8808): `0.0.0.0`, `10.0.0.5:9000`, `::`, `[::]`, `[::1]:9000`. IPv4-only, IPv6-only and mixed lists all work. With no address the server listens on all interfaces, IPv4 and IPv6 (`0.0.0.0:8808` and `[::]:8808`, the IPv6 socket set to IPv6-only, so it behaves the same on Windows, Linux and macOS), so it accepts remote connections unless you give loopback addresses (`127.0.0.1,[::1]`).
 
 It serves Streamable HTTP on `/mcp`. Clients must send `Authorization: Bearer <token>`. At startup the server prints its version, the settings file it loaded, the URL, and the bearer token (on stderr).
 
-- **Token:** generated on first start (256 random bits, prefixed `meshmcp_`) and stored in `mcp-http-token.txt` (`MCP_HTTP_TOKEN_FILE` to move it). `--new-token` replaces it.
-- **HTTPS:** TLS needs the certificate (public, sent to clients) and its private key. Without them, a self-signed certificate is created in `mcp-tls/` for `localhost`, `127.0.0.1`, `::1`, this machine's host name and any names in `MCP_TLS_NAMES` (`install --tls-names` sets it). If that set of names changes, a new certificate is made; clients must trust it.
+- **Token:** generated on first start (256 random bits, prefixed `meshmcp_`) and stored in `mcp-http-token.txt` (`[server] token_file` to move it). `--new-token` replaces it.
+- **HTTPS:** TLS needs the certificate (public, sent to clients) and its private key. Without them, a self-signed certificate is created in `mcp-tls/` for `localhost`, `127.0.0.1`, `::1`, this machine's host name and any names in `[server] tls_names` (`install --tls-names` sets it). If that set of names changes, a new certificate is made; clients must trust it.
 - **Plain HTTP** on a non-loopback address works but prints a warning for each such address, since the token crosses the network unencrypted.
 - All callers share the configured MeshCentral logins.
 
@@ -267,7 +277,7 @@ meshcentral-mcp update --check     # only report whether one is available
 meshcentral-mcp update --rollback  # go back to the version before the last update
 ```
 
-The server also checks for a newer release at startup and, if there is one, says so on stderr (never stdout, which carries MCP in stdio mode). `MESH_UPDATE_CHECK=0` turns that off.
+The server also checks for a newer release at startup and, if there is one, says so on stderr (never stdout, which carries MCP in stdio mode). `[update] check = false` turns that off.
 
 Updates are signed. Each release has a `SHA256SUMS` file and `SHA256SUMS.sig`, an Ed25519 signature of it made with a key that exists only as a repository secret; the matching public key is built into the binary. `update` installs a release only if the signature verifies and the downloaded binary matches its checksum, so a tampered download or an edited release page can't install anything. The previous binary is kept next to the new one as `.old` for `--rollback`. Restart the server and your MCP clients afterwards.
 

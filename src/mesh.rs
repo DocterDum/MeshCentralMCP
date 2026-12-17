@@ -80,7 +80,7 @@ pub fn control_url(server: &str) -> Result<String> {
     } else if s.starts_with("wss://") || s.starts_with("ws://") {
         s.to_string()
     } else {
-        bail!("MESH_SERVER_URL must start with https:// or wss://");
+        bail!("must start with https:// or wss://");
     };
     Ok(format!("{base}/control.ashx"))
 }
@@ -440,7 +440,7 @@ impl Conn {
 pub struct Mesh {
     server: String,
     creds: Credentials,
-    /// Skip TLS certificate verification for this server (`MESH_TLS_INSECURE`).
+    /// Skip TLS certificate verification for this server (`tls_insecure`).
     insecure: bool,
     conn: Mutex<Option<Arc<Conn>>>,
 }

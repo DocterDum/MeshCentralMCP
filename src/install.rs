@@ -166,23 +166,34 @@ pub fn install(o: Options) -> Result<()> {
         anyhow::ensure!(p.is_file(), "{} does not exist", p.display());
         Ok(p.to_string_lossy().into_owned())
     };
+    let list = |v: &[String]| {
+        config::Value::List(
+            v.iter()
+                .flat_map(|s| s.split([',', ' ']))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
+        )
+    };
     let mut pairs = Vec::new();
     if let Some((_, addrs)) = &mode
         && !addrs.is_empty()
     {
-        pairs.push(("MCP_LISTEN", addrs.join(",")));
+        pairs.push(("listen", list(addrs)));
     }
     if let (Some(c), Some(k)) = (&o.tls_cert, &o.tls_key) {
-        pairs.push(("MCP_TLS_CERT", abs(c)?));
-        pairs.push(("MCP_TLS_KEY", abs(k)?));
+        pairs.push(("tls_cert", config::Value::Str(abs(c)?)));
+        pairs.push(("tls_key", config::Value::Str(abs(k)?)));
     }
     if let Some(n) = &o.tls_names {
-        pairs.push(("MCP_TLS_NAMES", n.clone()));
+        pairs.push(("tls_names", list(std::slice::from_ref(n))));
     }
     if !pairs.is_empty() {
         let text = std::fs::read_to_string(&file)?;
-        std::fs::write(&file, config::set_keys(&text, &pairs))
-            .with_context(|| format!("writing {}", file.display()))?;
+        let text = config::set_server_keys(&text, &pairs)
+            .with_context(|| format!("updating [server] in {}", file.display()))?;
+        std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
     }
 
     println!("Installed {}", exe.display());
@@ -195,23 +206,22 @@ pub fn install(o: Options) -> Result<()> {
             "existing file kept"
         }
     );
+    if created && sdir.join("config.env").is_file() {
+        println!(
+            "  {} is no longer read: copy its settings into {}",
+            sdir.join("config.env").display(),
+            file.display()
+        );
+    }
     for (k, v) in &pairs {
-        println!("  set {k}={v}");
+        println!("  set [server] {k} = {v}");
     }
 
     if let Some((scheme, addrs)) = &mode {
         register(o.system, &exe, scheme, &file, o.dry_run)?;
-        let settings: Vec<(String, String)> = dotenvy::from_path_iter(&file)
-            .map(|it| it.flatten().collect())
-            .unwrap_or_default();
-        let get = |k: &str| {
-            settings
-                .iter()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v.clone())
-        };
+        let settings = config::read_lenient(Some(&file));
         let addrs = if addrs.is_empty() {
-            get("MCP_LISTEN").into_iter().collect()
+            settings.server.listen.clone()
         } else {
             addrs.clone()
         };
@@ -230,13 +240,13 @@ pub fn install(o: Options) -> Result<()> {
             }
         }
         let paths = config::Paths {
-            config: Some(file.clone()),
+            config: file.clone(),
             data_dir: sdir.clone(),
         };
         println!(
             "Bearer token: created on first start in {}",
             paths
-                .data(get("MCP_HTTP_TOKEN_FILE"), "mcp-http-token.txt")
+                .data(settings.server.token_file.as_deref(), "mcp-http-token.txt")
                 .display()
         );
         println!("Claude configs not changed (only stdio entries are added automatically).");
