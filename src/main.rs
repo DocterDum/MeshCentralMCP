@@ -1,6 +1,7 @@
 mod audit;
 mod desktop;
 mod details;
+mod files;
 mod http;
 mod mesh;
 mod server;

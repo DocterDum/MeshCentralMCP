@@ -2,6 +2,7 @@
 
 use crate::audit;
 use crate::desktop::{Button, Desktop};
+use crate::files::Files;
 use crate::mesh::{Mesh, Outcome, Shell};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use crate::terminal::{Chunk, Terminal};
@@ -162,6 +163,32 @@ struct KeyArgs {
     /// Modifiers to hold while pressing it: ctrl, alt, shift, win.
     modifiers: Option<Vec<String>>,
     /// Longest to wait for the device to join the remote-desktop session, in seconds (default 30).
+    wait_secs: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FileDownloadArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// Full path of the file on the device.
+    path: String,
+    /// Save the file here, on the machine running this MCP server, instead of returning its contents.
+    save_to: Option<String>,
+    /// Longest to wait for the device to join the transfer, in seconds (default 30).
+    wait_secs: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FileUploadArgs {
+    /// Full node id from mesh_list_devices (e.g. "node//...").
+    device: String,
+    /// Full destination file path on the device, including the file name.
+    path: String,
+    /// A file on the machine running this MCP server to upload.
+    local_path: Option<String>,
+    /// Text to upload as the file's contents, instead of local_path.
+    content: Option<String>,
+    /// Longest to wait for the device to join the transfer, in seconds (default 30).
     wait_secs: Option<u64>,
 }
 
@@ -397,6 +424,86 @@ impl MeshServer {
     }
 
     #[tool(
+        description = "Download a file from a device. With save_to, the file is written to that path on the machine running this MCP server and only the size is returned. Without it, the file's contents are returned as text (binary files need save_to). path is the full path on the device, e.g. C:\\Windows\\Temp\\app.log."
+    )]
+    async fn mesh_file_download(
+        &self,
+        Parameters(a): Parameters<FileDownloadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let result: Result<(String, u64), ErrorData> = async {
+            let mut f = self.open_files(&a.device, a.wait_secs).await?;
+            let r = match &a.save_to {
+                Some(dest) => {
+                    let mut file = std::fs::File::create(dest).map_err(|e| err(format!("cannot create '{dest}': {e}")))?;
+                    let r = f.download(&a.path, &mut file).await;
+                    drop(file);
+                    if r.is_err() {
+                        let _ = std::fs::remove_file(dest); // don't leave a partial file
+                    }
+                    r.map(|n| (format!("saved {n} bytes to {dest}"), n)).map_err(internal)
+                }
+                None => {
+                    let mut buf = Vec::new();
+                    match f.download(&a.path, &mut buf).await {
+                        Ok(n) => String::from_utf8(buf)
+                            .map(|t| (t, n))
+                            .map_err(|_| err(format!("'{}' is a binary file ({n} bytes); use save_to to save it on the machine running this MCP server", a.path))),
+                        Err(e) => Err(internal(e)),
+                    }
+                }
+            };
+            f.finish().await;
+            r
+        }
+        .await;
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({
+                "tool": "mesh_file_download", "node_id": a.device, "path": a.path, "save_to": a.save_to,
+                "ok": result.is_ok(), "bytes": result.as_ref().map(|r| r.1).unwrap_or(0), "ms": started.elapsed().as_millis() as u64,
+            }),
+        );
+        Ok(CallToolResult::success(vec![ContentBlock::text(result?.0)]))
+    }
+
+    #[tool(
+        description = "Upload a file to a device, replacing any file already at that path. Give either local_path (a file on the machine running this MCP server) or content (text). path is the full destination file path on the device, including the file name, e.g. C:\\Windows\\Temp\\fix.ps1."
+    )]
+    async fn mesh_file_upload(
+        &self,
+        Parameters(a): Parameters<FileUploadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let source: Result<(Box<dyn std::io::Read + Send>, u64), ErrorData> = match (&a.local_path, &a.content) {
+            (Some(p), None) => std::fs::File::open(p)
+                .and_then(|f| f.metadata().map(|m| (f, m.len())))
+                .map(|(f, n)| (Box::new(f) as Box<dyn std::io::Read + Send>, n))
+                .map_err(|e| err(format!("cannot read '{p}': {e}"))),
+            (None, Some(c)) => Ok((Box::new(std::io::Cursor::new(c.clone().into_bytes())), c.len() as u64)),
+            _ => Err(err("give exactly one of local_path or content")),
+        };
+        let result: Result<u64, ErrorData> = async {
+            let (mut src, size) = source?;
+            let mut f = self.open_files(&a.device, a.wait_secs).await?;
+            let r = f.upload(&a.path, &mut *src, size).await.map_err(internal);
+            f.finish().await;
+            r
+        }
+        .await;
+        audit::log(
+            &self.cfg.audit_path,
+            serde_json::json!({
+                "tool": "mesh_file_upload", "node_id": a.device, "path": a.path, "local_path": a.local_path,
+                "content_bytes": a.content.as_ref().map(|c| c.len()),
+                "ok": result.is_ok(), "bytes": result.as_ref().copied().unwrap_or(0), "ms": started.elapsed().as_millis() as u64,
+            }),
+        );
+        let n = result?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("uploaded {n} bytes to {}", a.path))]))
+    }
+
+    #[tool(
         description = "Take a screenshot of a device's screen (its logged-in desktop) over MeshCentral's remote-desktop channel. Coordinates for mesh_click are in this image's pixels, which are the device's real screen pixels, though a client may display a scaled copy."
     )]
     async fn mesh_screenshot(
@@ -507,6 +614,25 @@ impl MeshServer {
             let url = self.mesh.desktop_url(device).await.map_err(internal)?;
             match Desktop::connect(&url, wait).await {
                 Ok(d) => return Ok(d),
+                Err(e) if e.to_string().contains("closed") => last = Some(e),
+                Err(e) => return Err(internal(e)),
+            }
+        }
+        Err(internal(last.unwrap()))
+    }
+
+    /// Open a file-transfer tunnel to a device.
+    async fn open_files(&self, device: &str, wait_secs: Option<u64>) -> Result<Files, ErrorData> {
+        let wait = Duration::from_secs(wait_secs.unwrap_or(30).max(1));
+        // As with the desktop: a tunnel opened right after another can be dropped; retry once.
+        let mut last = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let url = self.mesh.files_url(device).await.map_err(internal)?;
+            match Files::connect(&url, wait).await {
+                Ok(f) => return Ok(f),
                 Err(e) if e.to_string().contains("closed") => last = Some(e),
                 Err(e) => return Err(internal(e)),
             }

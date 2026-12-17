@@ -294,7 +294,7 @@ impl Conn {
         getrandom::fill(&mut idb).map_err(|e| anyhow::anyhow!("no secure random source: {e}"))?;
         let id: String = idb.iter().map(|b| format!("{b:02x}")).collect();
         self.send(&json!({
-            "action": "msg", "nodeid": node, "type": "tunnel", "usage": if protocol == 2 { 2 } else { 1 },
+            "action": "msg", "nodeid": node, "type": "tunnel", "usage": match protocol { 2 | 5 => protocol, _ => 1 },
             "value": format!("*/meshrelay.ashx?p={protocol}&nodeid={node}&id={id}&rauth={rcookie}"),
             "responseid": "terminal"
         }))
@@ -398,6 +398,11 @@ impl Mesh {
 
     pub async fn device_details(&self, node: &str) -> Result<(Option<Value>, Option<Value>)> {
         self.conn().await?.device_details(node).await
+    }
+
+    /// Relay URL for a file-transfer (protocol 5) tunnel to a device; the agent is told to join it.
+    pub async fn files_url(&self, node: &str) -> Result<String> {
+        self.conn().await?.tunnel_url(&self.server, node, 5).await
     }
 
     /// Relay URL for a remote-desktop (KVM, protocol 2) tunnel to a device; the agent is told to join it.

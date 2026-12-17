@@ -18,6 +18,8 @@ Written in Rust. Talks to MeshCentral over `wss://<server>/control.ashx`, the sa
 | `mesh_terminal_close` | Close a session |
 | `mesh_terminal_list` | List open sessions |
 | `mesh_device_details` | OS, agent, network adapters, BIOS, motherboard, CPU, GPU, RAM, storage and volumes, as on MeshCentral's Details tab (the server's stored copy, not a live read; BitLocker recovery keys are never included) |
+| `mesh_file_download` | Download a file from a device: saved to a path on the machine running the MCP server (`save_to`), or returned as text |
+| `mesh_file_upload` | Upload a file to a device (`local_path` on the MCP server's machine, or text `content`), replacing any file at that path |
 | `mesh_screenshot` | Screenshot of the device's screen, over MeshCentral's remote-desktop channel |
 | `mesh_click` | Click or double-click at screen pixel coordinates (left, right or middle button) |
 | `mesh_type` | Type text, with an optional per-character delay (newline = Enter, tab = Tab) |
