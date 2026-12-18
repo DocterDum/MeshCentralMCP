@@ -136,6 +136,26 @@ fn console_text(t: &str) -> Option<Option<String>> {
     )
 }
 
+/// For an IP-KVM device the server can't reach: whether a console message says
+/// the server is waiting for it because connecting failed (`msgid` 18 with a
+/// status code other than "connecting"). `None` for other messages, including
+/// the empty one that clears the last before a new reason.
+fn ipkvm_failing(t: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    if v.get("type")?.as_str()? != "console" || !v.get("msg")?.is_string() {
+        return None;
+    }
+    let code = v.get("code").and_then(|c| c.as_str());
+    Some(
+        v.get("msgid").and_then(|m| m.as_u64()) == Some(18)
+            && code.is_some_and(|c| c != "connecting"),
+    )
+}
+
+/// How long an IP-KVM device may stay in a failed state before connecting gives
+/// up: the server retries every few seconds, so a passing failure can recover.
+const IPKVM_FAIL_GRACE: Duration = Duration::from_secs(6);
+
 /// " (the device said: ...)" for error messages, if it said anything.
 fn said(console: &Option<String>) -> String {
     console
@@ -174,7 +194,15 @@ impl Video {
             self.live = 0;
         }
         if flags & VIDEO_KEY != 0 && self.decoder.is_none() {
-            match openh264::decoder::Decoder::new() {
+            // No flushing after each access unit (the crate's default): with
+            // non-reference frames, as the GL.iNet Comet sends, flushing runs the
+            // decoder out of picture buffers and every later frame fails.
+            let config = openh264::decoder::DecoderConfig::new()
+                .flush_after_decode(openh264::decoder::Flush::NoFlush);
+            match openh264::decoder::Decoder::with_api_config(
+                openh264::OpenH264API::from_source(),
+                config,
+            ) {
                 Ok(d) => self.decoder = Some(d),
                 Err(e) => {
                     self.error = Some(e.to_string());
@@ -445,9 +473,16 @@ impl Desktop {
 
         let deadline = Instant::now() + wait;
         let mut console = None;
+        // When an IP-KVM device was reported unreachable (or similar), and not recovered since.
+        let mut failing: Option<Instant> = None;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let end = failing.map_or(deadline, |at| deadline.min(at + IPKVM_FAIL_GRACE));
+            let left = end.saturating_duration_since(Instant::now());
             match timeout(left, ws.next()).await {
+                Err(_) if end < deadline => bail!(
+                    "the server can't reach this IP-KVM device{}",
+                    said(&console)
+                ),
                 Err(_) => bail!(
                     "the device did not join within {}s (offline, no remote-control rights, or its consent prompt was not accepted){}",
                     wait.as_secs(),
@@ -468,6 +503,13 @@ impl Desktop {
                 Ok(Some(Ok(Message::Text(t)))) => {
                     if let Some(m) = console_text(&t) {
                         console = m;
+                    }
+                    match ipkvm_failing(&t) {
+                        Some(true) => {
+                            failing.get_or_insert_with(Instant::now);
+                        }
+                        Some(false) => failing = None,
+                        None => {}
                     }
                 }
                 Ok(Some(Ok(_))) => {}
@@ -1273,6 +1315,28 @@ mod tests {
         };
         assert!(near(img.get_pixel(10, 48), [220, 20, 20]));
         assert!(near(img.get_pixel(118, 48), [20, 20, 220]));
+    }
+
+    #[test]
+    fn unreachable_ipkvm_is_noticed() {
+        let wait = |code: &str| {
+            format!(
+                r#"{{"ctrlChannel":"102938","type":"console","msg":"Waiting for the IP-KVM device: x","msgid":18,"msgargs":["x"],"code":"{code}"}}"#
+            )
+        };
+        assert_eq!(ipkvm_failing(&wait("unreachable")), Some(true));
+        assert_eq!(ipkvm_failing(&wait("loginfailed")), Some(true));
+        assert_eq!(ipkvm_failing(&wait("connecting")), Some(false));
+        assert_eq!(
+            ipkvm_failing(r#"{"ctrlChannel":"102938","type":"console","msg":"Denied","msgid":2}"#),
+            Some(false)
+        );
+        // Clearing the last message before the next one changes nothing.
+        assert_eq!(
+            ipkvm_failing(r#"{"ctrlChannel":"102938","type":"console","msg":null}"#),
+            None
+        );
+        assert_eq!(ipkvm_failing("c"), None);
     }
 
     #[test]
