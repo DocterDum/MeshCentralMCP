@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "meshcentral-mcp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,8 @@ futures-util = "0.3.34"
 getrandom = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 indexmap = { version = "2.15.0", features = ["serde"] }
+# H.264 decoding (IP-KVM devices), OpenH264 compiled from source, never Cisco's prebuilt binary.
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 rmcp = { version = "3.8.0", features = ["server", "macros", "transport-io", "transport-streamable-http-server", "elicitation"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

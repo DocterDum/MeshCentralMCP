@@ -13,6 +13,17 @@
 //! agent adds its offset within the virtual desktop. The selection lives in the
 //! agent's KVM process, not the connection, so it is always set explicitly.
 //!
+//! IP-KVM devices (MeshCentral with IP-KVM support: Comet, PiKVM, BliKVM,
+//! JetKVM) have no agent: the server is the desktop peer and relays the KVM's
+//! H.264 stream as cmd 91 (`[u8 codec, 1 = H.264 Annex-B][u8 flags, 1 = key,
+//! 2 = reset][u16 0][u32 timestamp ms][access unit]`), keyframes carrying their
+//! SPS/PPS. It streams only to viewers that offered H.264 in an options message
+//! before "2", and says "requires H.264" (cmd 17) otherwise. Unpausing (cmd 8)
+//! replays the server's cached group of pictures (keyframe and the deltas since);
+//! that and cmd 6 resync a viewer at most once per 5 seconds. Monitor and
+//! compression commands are ignored; input is the same as for agents. Video is
+//! decoded with OpenH264, compiled from source.
+//!
 //! A `Desktop` is kept open between tool calls (see server.rs). Its screen
 //! stream runs only while a screenshot is being taken: while it runs, the agent
 //! applies input only between frames (measured at about 3 characters a second).
@@ -36,6 +47,183 @@ struct Partial {
     buf: Vec<u8>,
 }
 
+/// Reassembles commands from websocket messages.
+#[derive(Default)]
+struct Reader {
+    partial: Option<Partial>,
+}
+
+impl Reader {
+    fn feed(&mut self, b: &[u8]) -> Option<Frame> {
+        if let Some(p) = self.partial.as_mut() {
+            p.buf.extend_from_slice(b);
+            if p.buf.len() >= p.size {
+                let mut p = self.partial.take().unwrap();
+                p.buf.truncate(p.size);
+                return Some(Frame {
+                    cmd: p.cmd,
+                    data: p.buf,
+                });
+            }
+            return None;
+        }
+        if b.len() < 4 {
+            return None;
+        }
+        let (mut cmd, mut size, mut view) = (
+            u16::from_be_bytes([b[0], b[1]]),
+            u16::from_be_bytes([b[2], b[3]]) as usize,
+            b,
+        );
+        if cmd == 27 && size == 8 && b.len() >= 10 {
+            // Jumbo wrapper: the real command follows, with a 24-bit size.
+            cmd = u16::from_be_bytes([b[8], b[9]]);
+            size = ((b[5] as usize) << 16) | ((b[6] as usize) << 8) | b[7] as usize;
+            view = &b[8..];
+        }
+        if size > view.len() {
+            self.partial = Some(Partial {
+                cmd,
+                size,
+                buf: view.to_vec(),
+            });
+            return None;
+        }
+        Some(Frame {
+            cmd,
+            data: view[..size].to_vec(),
+        })
+    }
+}
+
+/// H.264 video (IP-KVM devices).
+const VIDEO: u16 = 91;
+const VIDEO_KEY: u8 = 1;
+const VIDEO_RESET: u8 = 2;
+
+/// Sent before "2": IP-KVM devices stream only to viewers that can decode H.264.
+/// Agents store connection options and use none of these, so it is always sent.
+const VIDEO_OPTIONS: &str = r#"{"type":"options","vcodecs":["h264"]}"#;
+
+/// Text the device shows instead of the screen: cmd 17 (MNG_KVM_MESSAGE, for
+/// example the IP-KVM "requires H.264") or a cmd 65 alert (alerts starting with
+/// '.' are debug output).
+fn refusal(f: &Frame) -> Option<String> {
+    if !matches!(f.cmd, 17 | 65) || f.data.len() <= 4 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&f.data[4..]);
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if text.is_empty() || (f.cmd == 65 && text.starts_with('.')) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// A console message (`{"type":"console","msg":...}`), such as a consent prompt
+/// or an IP-KVM waiting for its device. `Some(None)` clears the last one.
+fn console_text(t: &str) -> Option<Option<String>> {
+    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    if v.get("type")?.as_str()? != "console" {
+        return None;
+    }
+    Some(
+        v.get("msg")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(String::from),
+    )
+}
+
+/// " (the device said: ...)" for error messages, if it said anything.
+fn said(console: &Option<String>) -> String {
+    console
+        .as_ref()
+        .map(|m| format!(" (the device said: {m})"))
+        .unwrap_or_default()
+}
+
+/// Decodes cmd 91 commands, keeping the newest picture.
+#[derive(Default)]
+struct Video {
+    decoder: Option<openh264::decoder::Decoder>,
+    picture: Option<image::RgbImage>,
+    /// Arrival time and timestamp of the previous command.
+    last: Option<(Instant, u32)>,
+    /// Commands in a row that arrived at the pace they were captured: the replayed
+    /// group of pictures is done and this is live video.
+    live: u32,
+    error: Option<String>,
+}
+
+impl Video {
+    /// Feed one cmd 91 command (header included), received at `now`. Delta
+    /// frames before the first keyframe are skipped. Returns whether a picture
+    /// was decoded.
+    fn feed(&mut self, data: &[u8], now: Instant) -> bool {
+        if data.len() < 12 || data[4] != 1 {
+            return false; // Not H.264
+        }
+        let flags = data[5];
+        let ts = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+        if flags & VIDEO_RESET != 0 {
+            // Stream restart, or the start of a replayed group of pictures.
+            self.decoder = None;
+            self.last = None;
+            self.live = 0;
+        }
+        if flags & VIDEO_KEY != 0 && self.decoder.is_none() {
+            match openh264::decoder::Decoder::new() {
+                Ok(d) => self.decoder = Some(d),
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    return false;
+                }
+            }
+        }
+        let Some(decoder) = self.decoder.as_mut() else {
+            return false;
+        };
+        if let Some((at, prev)) = self.last {
+            let arrived = now.saturating_duration_since(at).as_millis() as u64;
+            let span = ts.wrapping_sub(prev) as u64;
+            if span > 0 && span < 10_000 {
+                self.live = if arrived * 2 >= span {
+                    self.live + 1
+                } else {
+                    0
+                };
+            }
+        }
+        self.last = Some((now, ts));
+        match decoder.decode(&data[12..]) {
+            Ok(Some(yuv)) => {
+                use openh264::formats::YUVSource;
+                let (w, h) = yuv.dimensions();
+                let mut rgb = vec![0; w * h * 3];
+                yuv.write_rgb8(&mut rgb);
+                self.picture = image::RgbImage::from_raw(w as u32, h as u32, rgb);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                // Wait for the next keyframe.
+                self.error = Some(e.to_string());
+                self.decoder = None;
+                self.last = None;
+                self.live = 0;
+                false
+            }
+        }
+    }
+
+    /// The picture is current: live video follows it.
+    fn caught_up(&self) -> bool {
+        self.picture.is_some() && self.live >= 2
+    }
+}
+
 /// One monitor, as the agent reports it.
 #[derive(Clone, Copy)]
 pub struct Display {
@@ -48,7 +236,13 @@ pub struct Display {
 
 pub struct Desktop {
     ws: Ws,
-    partial: Option<Partial>,
+    reader: Reader,
+    /// The screen arrives as H.264 video (an IP-KVM device), not JPEG tiles.
+    h264: bool,
+    /// Picture decoded while connecting, used by a screenshot right after.
+    fresh: Option<(image::RgbImage, Instant)>,
+    /// Last console message, explains a failure to connect.
+    console: Option<String>,
     /// Size of what is captured: the selected monitor, or all of them.
     pub width: u16,
     pub height: u16,
@@ -250,67 +444,123 @@ impl Desktop {
             .context("remote desktop websocket handshake failed")?;
 
         let deadline = Instant::now() + wait;
+        let mut console = None;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match timeout(left, ws.next()).await {
                 Err(_) => bail!(
-                    "the device did not join within {}s (offline, no remote-control rights, or its consent prompt was not accepted)",
-                    wait.as_secs()
+                    "the device did not join within {}s (offline, no remote-control rights, or its consent prompt was not accepted){}",
+                    wait.as_secs(),
+                    said(&console)
                 ),
                 Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
-                    bail!("connection closed before the device joined")
+                    bail!(
+                        "connection closed before the device joined{}",
+                        said(&console)
+                    )
                 }
                 Ok(Some(Err(e))) => return Err(anyhow!(e)),
                 // "c" (or "cr", recorded) means the agent has joined the tunnel.
                 Ok(Some(Ok(Message::Text(t)))) if t.as_str() == "c" || t.as_str() == "cr" => {
                     break;
                 }
+                // An IP-KVM server says why it is waiting (device not connected).
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    if let Some(m) = console_text(&t) {
+                        console = m;
+                    }
+                }
                 Ok(Some(Ok(_))) => {}
             }
         }
+        ws.send(Message::Text(VIDEO_OPTIONS.into())).await?;
         ws.send(Message::Text("2".into())).await?; // 2 = remote desktop
 
         let mut d = Desktop {
             ws,
-            partial: None,
+            reader: Reader::default(),
+            h264: false,
+            fresh: None,
+            console,
             width: 0,
             height: 0,
             multi: false,
             displays: Vec::new(),
             selected: 0,
         };
+        // Video that arrives before the screen size is decoded below.
+        let mut early = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while d.width == 0 {
             let left = deadline.saturating_duration_since(Instant::now());
-            match d.next_frame(left).await? {
-                None => bail!(
-                    "the device sent no screen size (desktop unavailable, or nobody is logged in)"
+            match d.next_frame(left).await {
+                Err(e) => return Err(d.explain(e)),
+                Ok(None) => bail!(
+                    "the device sent no screen size (desktop unavailable, or nobody is logged in){}",
+                    said(&d.console)
                 ),
-                Some(f) => {
+                Ok(Some(f)) => {
+                    if let Some(text) = refusal(&f) {
+                        bail!("the device refused remote desktop: {text}");
+                    }
                     d.note(&f);
-                }
-            }
-        }
-        d.send(compression(70)).await?;
-        d.send(UNPAUSE.to_vec()).await?;
-        // The monitor list follows the screen size; older agents may not send it.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match d.next_frame(left).await? {
-                None => break,
-                Some(f) => {
-                    if d.note(&f).is_some() {
-                        break;
+                    if f.cmd == VIDEO {
+                        early.push(f);
                     }
                 }
             }
         }
-        d.send(PAUSE.to_vec()).await?;
+        if !d.h264 {
+            d.send(compression(70)).await?;
+            d.send(UNPAUSE.to_vec()).await?;
+            // The monitor list follows the screen size; older agents may not send it.
+            // An IP-KVM sends video instead.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match d.next_frame(left).await? {
+                    None => break,
+                    Some(f) => {
+                        if f.cmd == VIDEO {
+                            d.note(&f);
+                            early.push(f);
+                            break;
+                        }
+                        if d.note(&f).is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if d.h264 {
+            // The stream started with "2" (with the server's cached group of
+            // pictures), so decode it now: unpausing later resyncs at most once per
+            // 5 seconds. A failure here is reported by the next screenshot.
+            d.multi = false;
+            d.displays.clear();
+            d.selected = 0;
+            if let Ok(img) = d.video(Duration::from_secs(10), early).await {
+                d.fresh = Some((img, Instant::now()));
+            }
+        } else {
+            d.send(PAUSE.to_vec()).await?;
+        }
         Ok(d)
     }
 
+    /// An error for a connection lost before the screen arrived, with the
+    /// device's console message (a consent prompt that was declined, say).
+    fn explain(&self, e: anyhow::Error) -> anyhow::Error {
+        match &self.console {
+            Some(m) => anyhow!("remote desktop ended before the screen arrived: {m}"),
+            None => e,
+        }
+    }
+
     async fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        // Anything sent (input, a resync) makes a picture decoded earlier stale.
+        self.fresh = None;
         self.ws.send(Message::Binary(msg.into())).await?;
         Ok(())
     }
@@ -351,6 +601,10 @@ impl Desktop {
                 self.selected = if sel == 0xFFFF { 0 } else { sel };
                 Some(self.selected)
             }
+            VIDEO => {
+                self.h264 = true;
+                None
+            }
             _ => None,
         }
     }
@@ -368,7 +622,7 @@ impl Desktop {
             };
             match msg {
                 Message::Binary(b) => {
-                    if let Some(f) = self.feed(&b) {
+                    if let Some(f) = self.reader.feed(&b) {
                         return Ok(Some(f));
                     }
                 }
@@ -380,51 +634,15 @@ impl Desktop {
                         ))
                         .await;
                 }
+                Message::Text(t) => {
+                    if let Some(m) = console_text(&t) {
+                        self.console = m;
+                    }
+                }
                 Message::Close(_) => bail!("remote desktop connection closed"),
                 _ => {}
             }
         }
-    }
-
-    fn feed(&mut self, b: &[u8]) -> Option<Frame> {
-        if let Some(p) = self.partial.as_mut() {
-            p.buf.extend_from_slice(b);
-            if p.buf.len() >= p.size {
-                let mut p = self.partial.take().unwrap();
-                p.buf.truncate(p.size);
-                return Some(Frame {
-                    cmd: p.cmd,
-                    data: p.buf,
-                });
-            }
-            return None;
-        }
-        if b.len() < 4 {
-            return None;
-        }
-        let (mut cmd, mut size, mut view) = (
-            u16::from_be_bytes([b[0], b[1]]),
-            u16::from_be_bytes([b[2], b[3]]) as usize,
-            b,
-        );
-        if cmd == 27 && size == 8 && b.len() >= 10 {
-            // Jumbo wrapper: the real command follows, with a 24-bit size.
-            cmd = u16::from_be_bytes([b[8], b[9]]);
-            size = ((b[5] as usize) << 16) | ((b[6] as usize) << 8) | b[7] as usize;
-            view = &b[8..];
-        }
-        if size > view.len() {
-            self.partial = Some(Partial {
-                cmd,
-                size,
-                buf: view.to_vec(),
-            });
-            return None;
-        }
-        Some(Frame {
-            cmd,
-            data: view[..size].to_vec(),
-        })
     }
 
     /// Read whatever has queued up without waiting, noting size and monitor
@@ -477,9 +695,9 @@ impl Desktop {
         }
     }
 
-    /// Ask for the whole screen and assemble it from the tiles that arrive, then
-    /// crop to `region` (x, y, width, height in screen pixels) and shrink to at
-    /// most `max_width` pixels wide.
+    /// Capture the whole screen (JPEG tiles, or H.264 video from an IP-KVM),
+    /// then crop to `region` (x, y, width, height in screen pixels) and shrink to
+    /// at most `max_width` pixels wide.
     pub async fn screenshot(
         &mut self,
         overall: Duration,
@@ -487,6 +705,67 @@ impl Desktop {
         max_width: Option<u32>,
     ) -> Result<Shot> {
         self.drain().await?;
+        let fresh = self
+            .fresh
+            .take()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(2));
+        let canvas = match fresh {
+            Some((img, _)) => img,
+            None => {
+                let mut early = Vec::new();
+                let tiles = if self.h264 {
+                    None
+                } else {
+                    self.tiles(overall, &mut early).await?
+                };
+                match tiles {
+                    Some(canvas) => canvas,
+                    None => self.video(overall, early).await?,
+                }
+            }
+        };
+
+        let (cw, ch) = (canvas.width(), canvas.height());
+        let region = match region {
+            Some([x, y, w, h]) => {
+                if w == 0 || h == 0 || x >= cw || y >= ch {
+                    bail!("region {x},{y} {w}x{h} is outside the {cw}x{ch} screen");
+                }
+                (x, y, w.min(cw - x), h.min(ch - y))
+            }
+            None => (0, 0, cw, ch),
+        };
+        let mut img = if region == (0, 0, cw, ch) {
+            canvas
+        } else {
+            image::imageops::crop_imm(&canvas, region.0, region.1, region.2, region.3).to_image()
+        };
+        if let Some(mw) = max_width.filter(|mw| *mw >= 16 && *mw < img.width()) {
+            let nh = ((img.height() as u64 * mw as u64) / img.width() as u64).max(1) as u32;
+            img = image::imageops::resize(&img, mw, nh, image::imageops::FilterType::Triangle);
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )?;
+        Ok(Shot {
+            jpeg,
+            region,
+            image_width: img.width(),
+            image_height: img.height(),
+        })
+    }
+
+    /// Ask for the whole screen and assemble it from the JPEG tiles that arrive.
+    /// `None` if H.264 video arrives instead (its first command is put in `early`).
+    async fn tiles(
+        &mut self,
+        overall: Duration,
+        early: &mut Vec<Frame>,
+    ) -> Result<Option<image::RgbImage>> {
         self.send(UNPAUSE.to_vec()).await?;
         self.send(REFRESH.to_vec()).await?; // resend the full screen
         let mut canvas = image::RgbImage::new(self.width as u32, self.height as u32);
@@ -523,6 +802,11 @@ impl Desktop {
                             }
                         }
                     }
+                    VIDEO => {
+                        self.note(&f);
+                        early.push(f);
+                        return Ok(None);
+                    }
                     _ => {
                         // A size change (resolution, or another monitor selected) restarts the capture.
                         let before = (self.width, self.height);
@@ -555,38 +839,84 @@ impl Desktop {
         // Stop the stream as soon as the picture is complete: while it runs, the agent
         // applies input only between frames, so typed text falls seconds behind.
         self.send(PAUSE.to_vec()).await?;
+        Ok(Some(canvas))
+    }
 
-        let (cw, ch) = (canvas.width(), canvas.height());
-        let region = match region {
-            Some([x, y, w, h]) => {
-                if w == 0 || h == 0 || x >= cw || y >= ch {
-                    bail!("region {x},{y} {w}x{h} is outside the {cw}x{ch} screen");
-                }
-                (x, y, w.min(cw - x), h.min(ch - y))
-            }
-            None => (0, 0, cw, ch),
-        };
-        let mut img = if region == (0, 0, cw, ch) {
-            canvas
-        } else {
-            image::imageops::crop_imm(&canvas, region.0, region.1, region.2, region.3).to_image()
-        };
-        if let Some(mw) = max_width.filter(|mw| *mw >= 16 && *mw < img.width()) {
-            let nh = ((img.height() as u64 * mw as u64) / img.width() as u64).max(1) as u32;
-            img = image::imageops::resize(&img, mw, nh, image::imageops::FilterType::Triangle);
+    /// Decode the H.264 stream from its next keyframe until the picture is
+    /// current, then pause it. `early` holds commands that already arrived.
+    async fn video(&mut self, overall: Duration, early: Vec<Frame>) -> Result<image::RgbImage> {
+        let r = self.video_until_current(overall, early).await;
+        self.send(PAUSE.to_vec()).await?;
+        let mut img = r?;
+        let (w, h) = (self.width as u32, self.height as u32);
+        if w == 0 || h == 0 {
+            (self.width, self.height) = (img.width() as u16, img.height() as u16);
+        } else if (img.width(), img.height()) != (w, h) {
+            // Coordinates are in screen pixels (cmd 7); the viewer scales video to them too.
+            img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
         }
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            image::ExtendedColorType::Rgb8,
-        )?;
-        Ok(Shot {
-            jpeg,
-            region,
-            image_width: img.width(),
-            image_height: img.height(),
+        Ok(img)
+    }
+
+    async fn video_until_current(
+        &mut self,
+        overall: Duration,
+        early: Vec<Frame>,
+    ) -> Result<image::RgbImage> {
+        // Unpausing makes the server replay its cached group of pictures (keyframe
+        // and deltas since); it is a no-op if the stream is already running.
+        self.send(UNPAUSE.to_vec()).await?;
+        let start = Instant::now();
+        let deadline = start + overall;
+        let mut v = Video::default();
+        for f in &early {
+            v.feed(&f.data, start);
+        }
+        // Stop at live video, or once the stream goes quiet (an unchanging screen
+        // may send nothing).
+        let idle = Duration::from_millis(400);
+        let (mut last, mut key_wait, mut resynced) = (start, start, false);
+        while !v.caught_up() && !(v.picture.is_some() && last.elapsed() >= idle) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let wait = match v.picture {
+                Some(_) => idle.saturating_sub(last.elapsed()),
+                None => Duration::from_secs(1),
+            };
+            match self.next_frame(wait.min(left)).await? {
+                Some(f) if f.cmd == VIDEO => {
+                    last = Instant::now();
+                    v.feed(&f.data, last);
+                }
+                Some(f) => {
+                    let before = (self.width, self.height);
+                    self.note(&f);
+                    if (self.width, self.height) != before {
+                        // New resolution: the stream restarts with a keyframe.
+                        v = Video::default();
+                        key_wait = Instant::now();
+                    }
+                }
+                None => {}
+            }
+            if v.picture.is_none() && !resynced && key_wait.elapsed() >= Duration::from_secs(6) {
+                // No keyframe: ask again (cmd 6). The server resyncs a viewer at most
+                // once per 5 seconds, so this is after the one unpausing asked for.
+                self.send(REFRESH.to_vec()).await?;
+                resynced = true;
+            }
+        }
+        v.picture.ok_or_else(|| {
+            anyhow!(
+                "no H.264 picture arrived within {}s (the device may have no video signal){}{}",
+                overall.as_secs(),
+                v.error
+                    .map(|e| format!("; decoder error: {e}"))
+                    .unwrap_or_default(),
+                said(&self.console)
+            )
         })
     }
 
@@ -826,6 +1156,123 @@ mod tests {
         assert_eq!(key_code("page_down"), Some((34, true)));
         assert_eq!(key_code(";"), Some((0xBA, false)));
         assert_eq!(key_code("bogus"), None);
+    }
+
+    /// A command as the server sends it: `[cmd][size][payload]`, jumbo-wrapped if asked.
+    fn command(cmd: u16, payload: &[u8], jumbo: bool) -> Vec<u8> {
+        let size = 4 + payload.len();
+        let mut b = Vec::new();
+        if jumbo {
+            b.extend([0, 27, 0, 8]);
+            b.extend((size as u32).to_be_bytes());
+        }
+        b.extend(cmd.to_be_bytes());
+        b.extend(if jumbo { 0 } else { size as u16 }.to_be_bytes());
+        b.extend(payload);
+        b
+    }
+
+    fn video_command(au: &[u8], flags: u8, ts: u32, jumbo: bool) -> Vec<u8> {
+        let mut p = vec![1, flags, 0, 0];
+        p.extend(ts.to_be_bytes());
+        p.extend(au);
+        command(VIDEO, &p, jumbo)
+    }
+
+    #[test]
+    fn device_messages_are_refusals() {
+        let mut r = Reader::default();
+        let f = r
+            .feed(&command(
+                17,
+                b"This device requires a browser with H.264",
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            refusal(&f).as_deref(),
+            Some("This device requires a browser with H.264")
+        );
+        let f = r
+            .feed(&command(65, b"Unable to capture\0\0", false))
+            .unwrap();
+        assert_eq!(refusal(&f).as_deref(), Some("Unable to capture"));
+        let f = r.feed(&command(65, b".debug output", false)).unwrap();
+        assert_eq!(refusal(&f), None);
+        let f = r.feed(&command(7, &[0, 0, 4, 0, 3, 0], false)).unwrap();
+        assert_eq!(refusal(&f), None);
+
+        assert_eq!(
+            console_text(r#"{"ctrlChannel":"102938","type":"console","msg":"Denied","msgid":2}"#),
+            Some(Some("Denied".to_string()))
+        );
+        assert_eq!(
+            console_text(r#"{"ctrlChannel":"102938","type":"console","msg":null}"#),
+            Some(None)
+        );
+        assert_eq!(console_text(r#"{"type":"metadata"}"#), None);
+        assert_eq!(console_text("c"), None);
+    }
+
+    #[test]
+    fn h264_video_decodes() {
+        use openh264::encoder::{Encoder, FrameType};
+        use openh264::formats::{RgbSliceU8, YUVBuffer};
+
+        // Left half red, right half blue.
+        let (w, h) = (128usize, 96usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for (i, px) in rgb.chunks_mut(3).enumerate() {
+            px.copy_from_slice(if i % w < w / 2 {
+                &[220, 20, 20]
+            } else {
+                &[20, 20, 220]
+            });
+        }
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (w, h)));
+        let mut enc = Encoder::new().unwrap();
+        let mut units = Vec::new();
+        for _ in 0..6 {
+            let bs = enc.encode(&yuv).unwrap();
+            let key = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
+            units.push((bs.to_vec(), key));
+        }
+        assert!(units[0].1, "the first frame is a keyframe");
+
+        // A delta before the keyframe is skipped; the keyframe goes in a jumbo
+        // wrapper split over two websocket messages, as large ones are.
+        let mut r = Reader::default();
+        let mut v = Video::default();
+        let t0 = Instant::now();
+        let f = r.feed(&video_command(&units[1].0, 0, 0, false)).unwrap();
+        assert!(!v.feed(&f.data, t0));
+        let key = video_command(&units[0].0, VIDEO_KEY | VIDEO_RESET, 0, true);
+        let (a, b) = key.split_at(key.len() / 2);
+        assert!(r.feed(a).is_none());
+        let f = r.feed(b).unwrap();
+        assert_eq!(f.cmd, VIDEO);
+        assert!(v.feed(&f.data, t0));
+        for (i, (au, key)) in units.iter().enumerate().skip(1) {
+            let flags = if *key { VIDEO_KEY } else { 0 };
+            let f = r
+                .feed(&video_command(au, flags, i as u32 * 40, false))
+                .unwrap();
+            // Frames 1-3 arrive at once (a replayed group of pictures), 4 and 5 at
+            // the pace they were captured (live video).
+            let at = if i <= 3 { 0 } else { (i as u64 - 3) * 40 };
+            v.feed(&f.data, t0 + Duration::from_millis(at));
+            assert_eq!(v.caught_up(), i == 5, "frame {i}");
+        }
+
+        let img = v.picture.unwrap();
+        assert_eq!((img.width(), img.height()), (w as u32, h as u32));
+        let near = |p: &image::Rgb<u8>, want: [u8; 3]| {
+            p.0.iter()
+                .zip(want)
+                .all(|(a, b)| (*a as i32 - b as i32).abs() < 40)
+        };
+        assert!(near(img.get_pixel(10, 48), [220, 20, 20]));
+        assert!(near(img.get_pixel(118, 48), [20, 20, 220]));
     }
 
     #[test]

@@ -59,10 +59,12 @@ Sessions are server-wide, not tied to an MCP client session (some clients open a
 
 Coordinates are screen pixels of the monitor shown. `display` picks it on multi-monitor devices: `0` = all monitors as one image, `1`-`N` = one monitor; the choice is remembered per device. The connection is kept open between calls, so a consent prompt (if the device group requires one) shows once; `wait_secs` (default 30) is how long to wait for the device to join. It is closed after `[desktop] idle_secs` (default 120) seconds without use.
 
+IP-KVM devices (MeshCentral with IP-KVM support: Comet, PiKVM, BliKVM, JetKVM) work too. MeshCentral relays their H.264 video, which is decoded here with OpenH264 (compiled into the binary from source); a screenshot waits for the next keyframe and decodes until the picture is current, which takes up to a few seconds. They show a single display. If the device or the server refuses remote desktop (no video signal, a declined consent prompt, an IP-KVM that is not connected), the call fails with its message instead of waiting.
+
 ## Setup
 
 1. In MeshCentral, create a login token (My Account).
-2. Install it (below), or download the binary from [Releases](https://github.com/DocterDum/MeshCentralMCP/releases), or build it with `cargo build --release` (needs Rust and, on Windows, the MSVC Build Tools).
+2. Install it (below), or download the binary from [Releases](https://github.com/DocterDum/MeshCentralMCP/releases), or build it with `cargo build --release` (needs Rust and a C++ compiler: on Windows the MSVC Build Tools; NASM, if installed, makes the H.264 decoder faster on x86).
 3. Fill in `config.toml`, the settings file that `install` (or `meshcentral-mcp init`) created in the per-user config folder. In a checkout you can instead copy `config.example.toml` to `config.toml`.
 
 ### Install
@@ -301,3 +303,5 @@ Updates are signed. Each release has a `SHA256SUMS` file and `SHA256SUMS.sig`, a
 ## License
 
 [AGPL-3.0](LICENSE)
+
+H.264 decoding uses [OpenH264](https://github.com/cisco/openh264) (BSD-2-Clause) through the [openh264](https://crates.io/crates/openh264) crate, compiled from source into the binary. Cisco's prebuilt OpenH264 binary, which comes with Cisco's patent license, is not used, so H.264 is not covered by that license. H.264 is subject to patents (licensed through Via LA, formerly MPEG LA); obtaining any license required where you build, distribute or use this software is your responsibility.
